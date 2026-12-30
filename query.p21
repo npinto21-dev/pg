@@ -1,0 +1,264 @@
+package pg@0.1
+
+use p21.db
+use p21.str
+use p21.bytes
+use p21.encoding
+
+func value_text(v: db.Value) : string {
+    if (v.Kind == db.INTEGER) { return $"%1", v.I }
+    if (v.Kind == db.FLOAT) { return $"%1", v.F }
+    if (v.Kind == db.BLOB) { return "\\x" + encoding.Hex(v.B) }
+    return v.S
+}
+
+func (w: *wbuf) param(v: db.Value) {
+    if (v.Kind == db.NULL) {
+        w.u32(-1)
+        return
+    }
+    d := value_text(v)#u8[]
+    w.u32(len(d))
+    w.raw(d)
+}
+
+func bind_execute(stmt: string, args: db.Value[], formats: int[]) : u8[] {
+    b := wbuf{}
+    b.cstr("")
+    b.cstr(stmt)
+    b.u16(0)
+    b.u16(len(args))
+    for (a in args) { b.param(a) }
+    b.u16(len(formats))
+    for (f in formats) { b.u16(f) }
+    d := wbuf{}
+    d.byte(80)
+    d.cstr("")
+    e := wbuf{}
+    e.cstr("")
+    e.u32(0)
+    parts : (u8[])[] = [msg("B", b.b), msg("D", d.b), msg("E", e.b)]
+    return bytes.Join(parts)
+}
+
+func parse_msg(name: string, sql: string) : u8[] {
+    p := wbuf{}
+    p.cstr(name)
+    p.cstr(sql)
+    p.u16(0)
+    return msg("P", p.b)
+}
+
+func binary_format(oid: int) : int {
+    if (oid == _OID_INT2 or oid == _OID_INT4 or oid == _OID_INT8 or oid == _OID_OID) { return 1 }
+    if (oid == _OID_FLOAT8 or oid == _OID_BOOL or oid == _OID_BYTEA) { return 1 }
+    return 0
+}
+
+func binary_value(oid: int, b: u8[]) : db.Value {
+    if (oid == _OID_BYTEA) { return db.Blob(b) }
+    if (oid == _OID_BOOL) { return db.Bool(b[0] != 0) }
+    n := 0
+    for (x in b) { n = (n << 8) | x#int }
+    if (oid == _OID_FLOAT8) {
+        p := (&n)#*f64
+        return db.Float(*p)
+    }
+    if (oid == _OID_INT2 and n >= 32768) { n -= 65536 }
+    if (oid == _OID_INT4 and n >= 2147483648) { n -= 4294967296 }
+    return db.Int(n)
+}
+
+func column_value(oid: int, raw: u8[]) : db.Value {
+    s := raw#string
+    if (oid == _OID_INT2 or oid == _OID_INT4 or oid == _OID_INT8 or oid == _OID_OID) {
+        n, e := str.ToInt(s)
+        if (e == null) { return db.Int(n) }
+    }
+    if (oid == _OID_FLOAT4 or oid == _OID_FLOAT8) {
+        f, e := str.ToFloat(s)
+        if (e == null) { return db.Float(f) }
+    }
+    if (oid == _OID_BOOL) { return db.Bool(s == "t") }
+    if (oid == _OID_BYTEA and str.StartsWith(s, "\\x")) {
+        b, e := encoding.FromHex(str.Sub(s, 2, len(s)))
+        if (e == null) { return db.Blob(b) }
+    }
+    return db.Text(s)
+}
+
+type outcome {
+    rs: db.Result
+    affected: int
+    oids: int[]
+}
+
+func (c: *Conn) collect() : outcome {
+    o := outcome{}
+    formats : int[] = []
+    failure := ""
+    while (true) {
+        m, e := c.read()
+        if (e != null) {
+            c.drop()
+            error(e)
+        }
+        k := m.kind
+        if (k == 84) {
+            n := get16(m.body, 0)
+            i := 2
+            o.rs.Columns = []
+            o.oids = []
+            formats = []
+            for (j := 0; j < n; j++) {
+                ne := cstr_end(m.body, i)
+                o.rs.Columns.push(bytes.Slice(m.body, i, ne)#string)
+                o.oids.push(get32(m.body, ne + 7))
+                formats.push(get16(m.body, ne + 17))
+                i = ne + 19
+            }
+        } else if (k == 68) {
+            n := get16(m.body, 0)
+            i := 2
+            row : db.Value[] = []
+            for (j := 0; j < n; j++) {
+                l := get32(m.body, i)
+                i += 4
+                if (l < 0) {
+                    row.push(db.Null())
+                } else {
+                    raw := bytes.Slice(m.body, i, i + l)
+                    if (formats[j] == 1) { row.push(binary_value(o.oids[j], raw)) } else { row.push(column_value(o.oids[j], raw)) }
+                    i += l
+                }
+            }
+            o.rs.Rows.push(row)
+        } else if (k == 67) {
+            tag := bytes.Slice(m.body, 0, cstr_end(m.body, 0))#string
+            parts := str.Split(tag, " ")
+            n, ne := str.ToInt(parts[len(parts) - 1])
+            if (ne == null) { o.affected = n }
+        } else if (k == 69) {
+            if (failure == "") { failure = error_text(m.body) }
+        } else if (k == 71) {
+            _, se := c.send(bytes.Concat(copy_fail("use CopyIn or CopyRows"), msg("S", [])))
+            if (se != null) {
+                c.drop()
+                error(se)
+            }
+        } else if (k == 90) {
+            if (failure != "") { error(failure, "db") }
+            return o
+        }
+
+    }
+    return o
+}
+
+func (c: *Conn) run(sql: string, args: db.Value[]) : outcome {
+    if (c.closed) { error("pg: the connection is closed", "db") }
+    c.lock()
+    _, se := c.send(bytes.Join([parse_msg("", sql), bind_execute("", args, []), msg("S", [])]))
+    if (se != null) {
+        c.drop()
+        c.unlock()
+        error(se)
+    }
+    o, err := c.collect()
+    c.unlock()
+    if (err != null) { error(err) }
+    return o
+}
+
+func (c: *Conn) Query(sql: string, args: db.Value[]) : db.Result {
+    o, err := c.run(sql, args)
+    if (err != null) { error(err) }
+    return o.rs
+}
+
+func (c: *Conn) Exec(sql: string, args: db.Value[]) : int {
+    o, err := c.run(sql, args)
+    if (err != null) { error(err) }
+    return o.affected
+}
+
+func (c: *Conn) Prepare(sql: string) : Stmt {
+    if (c.closed) { error("pg: the connection is closed", "db") }
+    c.nstmt++
+    name := $"p21_%1", c.nstmt
+    c.lock()
+    d := wbuf{}
+    d.byte(83)
+    d.cstr(name)
+    _, se := c.send(bytes.Join([parse_msg(name, sql), msg("D", d.b), msg("S", [])]))
+    if (se != null) {
+        c.drop()
+        c.unlock()
+        error(se)
+    }
+    o, err := c.collect()
+    c.unlock()
+    if (err != null) { error(err) }
+    s := Stmt{ c: c, name: name }
+    for (oid in o.oids) { s.formats.push(binary_format(oid)) }
+    return s
+}
+
+func (s: Stmt) exec(args: db.Value[]) : outcome {
+    s.c.lock()
+    _, se := s.c.send(bytes.Concat(bind_execute(s.name, args, s.formats), msg("S", [])))
+    if (se != null) {
+        s.c.unlock()
+        error(se)
+    }
+    o, err := s.c.collect()
+    s.c.unlock()
+    if (err != null) { error(err) }
+    return o
+}
+
+func (s: Stmt) Query(args: db.Value[]) : db.Result {
+    o, err := s.exec(args)
+    if (err != null) { error(err) }
+    return o.rs
+}
+
+func (s: Stmt) Exec(args: db.Value[]) : int {
+    o, err := s.exec(args)
+    if (err != null) { error(err) }
+    return o.affected
+}
+
+func (s: Stmt) Close() {
+    w := wbuf{}
+    w.byte(83)
+    w.cstr(s.name)
+    s.c.lock()
+    _, se := s.c.send(bytes.Concat(msg("C", w.b), msg("S", [])))
+    if (se != null) {
+        s.c.unlock()
+        error(se)
+    }
+    _, err := s.c.collect()
+    s.c.unlock()
+    if (err != null) { error(err) }
+}
+
+func (c: *Conn) Begin() {
+    _, e := c.Exec("BEGIN", [])
+    if (e != null) { error(e) }
+}
+
+func (c: *Conn) Commit() {
+    _, e := c.Exec("COMMIT", [])
+    if (e != null) { error(e) }
+}
+
+func (c: *Conn) Rollback() {
+    _, e := c.Exec("ROLLBACK", [])
+    if (e != null) { error(e) }
+}
+
+func (c: Conn) ServerVersion() : string { return c.Params["server_version"] }
+
+func (c: Conn) Secure() : bool { return c.secure }

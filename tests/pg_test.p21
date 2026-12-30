@@ -1,0 +1,204 @@
+use p21l.pg
+use p21.db
+use p21.os
+use p21.str
+use p21.async
+
+c := pg.Connect(os.Getenv("P21_PG_URL"))
+@"secure: %1, version 17: %2", c.Secure(), str.StartsWith(c.ServerVersion(), "17")
+cb := pg.Connect(os.Getenv("P21_PG_URL") + "&channel_binding=require")
+@"channel binding: %1", cb.Query("SELECT 1", []).Rows[0][0].Int()
+cb.Close()
+_, cberr := pg.Connect(str.Replace(os.Getenv("P21_PG_URL"), "sslmode=verify-full", "sslmode=disable") + "&channel_binding=require")
+@"channel binding without TLS: %1", str.Contains(cberr.message, "needs TLS")
+c.Exec("DROP TABLE IF EXISTS p21_t", [])
+c.Exec("CREATE TABLE p21_t (id serial PRIMARY KEY, nome text, preco numeric(10,2), qtd int, ok bool, dados bytea, x float8)", [])
+n := c.Exec("INSERT INTO p21_t (nome, preco, qtd, ok, dados, x) VALUES ($1, $2, $3, $4, $5, $6), ($7, NULL, 0, false, NULL, 2.5)",
+    [db.Text("café 'aspas' \"x\""), db.Text("19.99"), db.Int(3), db.Bool(true), db.Blob([0#u8, 255#u8, 10#u8]), db.Float(1.25), db.Text("b")])
+@"inserted: %n"
+rs := c.Query("SELECT id, nome, preco, qtd, ok, dados, x FROM p21_t ORDER BY id", [])
+@rs.Columns
+for (row in rs.Rows) {
+    @"%1 | %2 | %3 | %4 | %5 | %6 | %7", row[0].Int(), row[1].Str(), row[2].Str(), row[3].Int(), row[4].Bool(), len(row[5].Bytes()), row[6].Float()
+}
+@"null preco: %1, blob[1]: %2", rs.Rows[1][2].IsNull(), rs.Rows[0][5].Bytes()[1]
+@"returning: %1", c.Query("INSERT INTO p21_t (nome) VALUES ($1) RETURNING id", [db.Text("c")]).Rows[0][0].Int()
+@"updated: %1", c.Exec("UPDATE p21_t SET qtd = qtd + $1 WHERE nome <> $2", [db.Int(10), db.Text("zzz")])
+
+@"injection: %1", len(c.Query("SELECT id FROM p21_t WHERE nome = $1", [db.Text("x' OR '1'='1")]).Rows)
+
+_, err := c.Query("SELECT * FROM nao_existe", [])
+@"error: %1", err.message
+@"after error: %1", c.Query("SELECT 1 + $1::int AS v", [db.Int(41)]).Get(0, "v").Int()
+
+c.Begin()
+c.Exec("DELETE FROM p21_t", [])
+c.Rollback()
+@"after rollback: %1", c.Query("SELECT count(*) FROM p21_t", []).Rows[0][0].Int()
+
+st := c.Prepare("SELECT $1::int * 2")
+total := 0
+for (i := 1; i <= 100; i++) { total += st.Query([db.Int(i)]).Rows[0][0].Int() }
+st.Close()
+@"prepared: %total"
+
+big := c.Query("SELECT g, md5(g::text) FROM generate_series(1, 20000) g", [])
+@"rows: %1 last=%2", len(big.Rows), big.Rows[19999][0].Int()
+
+t1 := spawn(func() : int {
+    a := pg.Connect(os.Getenv("P21_PG_URL"))
+    r := a.Query("SELECT 1 FROM pg_sleep(0.3)", []).Rows[0][0].Int()
+    a.Close()
+    return r
+})
+t2 := spawn(func() : int {
+    b := pg.Connect(os.Getenv("P21_PG_URL"))
+    r := b.Query("SELECT 2 FROM pg_sleep(0.3)", []).Rows[0][0].Int()
+    b.Close()
+    return r
+})
+@"tasks: %1 %2", await(t1), await(t2)
+
+bad := str.Replace(os.Getenv("P21_PG_URL"), "s3gr3do", "errada")
+_, berr := pg.Connect(bad)
+@"bad password: %1", str.Contains(berr.message, "28P01")
+
+shared : task[int][] = []
+for (i := 0; i < 10; i++) {
+    k := i
+    shared.push(spawn(func() : int { return c.Query("SELECT $1::int * 10", [db.Int(k)]).Rows[0][0].Int() }))
+}
+ssum := 0
+for (r in await(shared)) { ssum += r }
+@"shared conn: %ssum"
+
+pool := pg.NewPool(os.Getenv("P21_PG_URL"), 4)
+ts : task[int][] = []
+for (i := 0; i < 20; i++) {
+    k := i
+    ts.push(spawn(func() : int {
+        acc := 0
+        for (j := 0; j < 10; j++) { acc += pool.Query("SELECT $1::int + $2::int", [db.Int(k), db.Int(j)]).Rows[0][0].Int() }
+        return acc
+    }))
+}
+psum := 0
+for (r in await(ts)) { psum += r }
+@"pool: %psum %1", pool.Stats()
+
+pool.Exec("CREATE TABLE IF NOT EXISTS p21_tx (v int)", [])
+pool.Exec("DELETE FROM p21_tx", [])
+pool.Tx(func(t: *pg.Conn) {
+    t.Exec("INSERT INTO p21_tx VALUES (1)", [])
+    t.Exec("INSERT INTO p21_tx VALUES (2)", [])
+})
+_, txerr := pool.Tx(func(t: *pg.Conn) {
+    t.Exec("INSERT INTO p21_tx VALUES (3)", [])
+    error("desistir", "app")
+})
+@"tx: %1 rollback=%2", pool.Query("SELECT count(*) FROM p21_tx", []).Rows[0][0].Int(), txerr.message
+
+pool.MaxIdleMs = 0
+async.Sleep(5)
+@"after idle: %1 %2", pool.Query("SELECT 7", []).Rows[0][0].Int(), pool.Stats()
+pool.Exec("DROP TABLE p21_tx", [])
+pool.Close()
+
+types := "SELECT 32767::int2, (-32768)::int2, (-2147483648)::int4, 2147483647::int4, (-9223372036854775808)::int8, 1.1::float4, 1.1::float8, -0.0::float8, 'NaN'::float8, true, false, '\\x00ff10'::bytea, ''::bytea, 12.340::numeric, NULL::int4, 'é'::text, 4294967295::oid"
+tx := c.Query(types, []).Rows[0]
+ps := c.Prepare(types)
+bx := ps.Query([]).Rows[0]
+ps.Close()
+func show(v: db.Value) : string {
+    d := $"%1 %2 %3 %4", v.Kind, v.I, v.F, v.S
+    return d + $" %1", v.B
+}
+same := 0
+for (i := 0; i < len(tx); i++) {
+    if (show(tx[i]) == show(bx[i])) { same++ } else { @"differs at %i" }
+}
+@"binary: %same of %1; %2 %3 %4 %5", len(tx), bx[1].Int(), bx[4].Int(), bx[6].Float(), bx[11].Bytes()
+
+c.Exec("CREATE TEMP TABLE p21_c (id int, \"No me\" text, x float8, b bytea)", [])
+rows : (db.Value[])[] = []
+for (i := 0; i < 30000; i++) { rows.push([db.Int(i), db.Text($"linha %i"), db.Float(i#f64 / 4.0), db.Blob([i#u8])]) }
+rows.push([db.Int(-1), db.Text("tab\t nl\n cr\r barra\\ \\N é"), db.Null(), db.Blob([])])
+rows.push([db.Int(-2), db.Null(), db.Float(0.1), db.Null()])
+@"copy rows: %1", c.CopyRows("p21_c", ["id", "No me", "x", "b"], rows)
+@"copy check: %1", c.Query("SELECT count(*), sum(x) FROM p21_c WHERE id >= 0 AND b = decode(lpad(to_hex(id % 256), 2, '0'), 'hex')", []).Rows[0][0].Int()
+esc := c.Query("SELECT \"No me\", x, b FROM p21_c WHERE id < 0 ORDER BY id DESC", []).Rows
+@"copy escapes: %1 null=%2 %3 %4", esc[0][0].Str() == rows[30000][1].Str(), esc[0][1].IsNull(), esc[1][0].IsNull(), esc[1][1].Float()
+@"copy none: %1", c.CopyRows("pg_temp.p21_c", ["id"], [])
+csv : string[] = []
+@"copy out: %1", c.CopyOut("COPY (SELECT id, \"No me\" FROM p21_c WHERE id BETWEEN 1 AND 3 ORDER BY id) TO STDOUT (FORMAT csv)", func(b: u8[]) { csv.push(b#string) })
+@str.Replace(str.Join(csv, ""), "\n", ";")
+blocks : string[] = ["100001,a\n1000", "02,b\n"]
+@"copy in: %1", c.CopyIn("COPY p21_c (id, \"No me\") FROM STDIN (FORMAT csv)", func() : u8[] {
+    if (len(blocks) == 0) { return [] }
+    b := blocks[0]
+    if (len(blocks) == 2) { blocks = [blocks[1]] } else { blocks = [] }
+    return b#u8[]
+})
+_, e1 := c.CopyIn("COPY p21_c (id) FROM STDIN", func() : u8[] { error("disco avariado", "io") })
+@"copy aborted: %1 %2", e1.kind, e1.message
+_, e2 := c.CopyRows("p21_c", ["id"], [[db.Int(1)], [db.Text("x")]])
+@"copy bad data: %1", str.Contains(e2.message, "22P02")
+_, e3 := c.CopyRows("nao_existe", ["id"], [[db.Int(1)]])
+@"copy bad table: %1", str.Contains(e3.message, "42P01")
+_, e4 := c.CopyIn("SELECT 1", func() : u8[] { return [] })
+_, e5 := c.CopyIn("COPY p21_c TO STDOUT", func() : u8[] { return [] })
+_, e6 := c.CopyOut("SELECT 1", func(b: u8[]) { })
+_, e7 := c.CopyOut("COPY p21_c FROM STDIN", func(b: u8[]) { })
+_, e8 := c.Exec("COPY p21_c FROM STDIN", [])
+@"wrong statement: %1 %2 %3 %4 %5", str.Contains(e4.message, "not a COPY"), str.Contains(e5.message, "not a COPY"), str.Contains(e6.message, "not a COPY"), str.Contains(e7.message, "not a COPY"), str.Contains(e8.message, "use CopyIn")
+_, e9 := c.CopyOut("COPY p21_c TO STDOUT", func(b: u8[]) { error("cheio", "io") })
+_, e10 := c.CopyRows("p21_c", ["id", "x"], [[db.Int(1)]])
+@"sink error: %1; row size: %2", e9.kind, e10.message
+@"after copy: %1", c.Query("SELECT count(*) FROM p21_c", []).Rows[0][0].Int()
+
+slow := spawn(func() : int {
+    r, e := c.Query("SELECT 1 FROM pg_sleep(20)", [])
+    if (e != null) { error(e) }
+    return len(r.Rows)
+})
+async.Sleep(200)
+c.Cancel()
+_, ce := await(slow)
+@"cancelled: %1", str.Contains(ce.message, "57014")
+@"after cancel: %1", c.Query("SELECT 5", []).Rows[0][0].Int()
+
+l := pg.Connect(os.Getenv("P21_PG_URL"))
+l.Listen("Canal \"a\"")
+_, te := l.WaitNotification(50)
+@"no note: %1", te.kind
+c.Notify("Canal \"a\"", "um")
+c.Begin()
+c.Notify("Canal \"a\"", "dois")
+c.Notify("outro", "não")
+c.Commit()
+l.Query("SELECT 1", [])
+n1 := l.WaitNotification(5000)
+n2 := l.WaitNotification(5000)
+@"notes: %n1.Payload %n2.Payload %n1.Channel %1", n1.Pid == n2.Pid
+w := spawn(func() : string { return l.WaitNotification(-1).Payload })
+async.Sleep(50)
+c.Notify("Canal \"a\"", "três")
+@"waiting: %1", await(w)
+l.Unlisten("Canal \"a\"")
+c.Notify("Canal \"a\"", "quatro")
+_, te2 := l.WaitNotification(50)
+@"unlisten: %1", te2.kind
+w2 := spawn(func() : string {
+    n, e := l.WaitNotification(-1)
+    if (e != null) { error(e) }
+    return n.Payload
+})
+async.Sleep(50)
+c.Query("SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND query LIKE 'UNLISTEN%'", [])
+_, ke := await(w2)
+@"terminated: %1 %2", ke.kind, str.Contains(ke.message, "57P01")
+l.Close()
+func one(q: db.Conn) : int { return q.Query("SELECT 9", []).Rows[0][0].Int() }
+@"through db.Conn: %1", one(&c)
+c.Exec("DROP TABLE p21_t", [])
+c.Close()

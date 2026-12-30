@@ -1,0 +1,141 @@
+package pg@0.1
+
+use p21.bytes
+
+type wbuf {
+    b: u8[]
+}
+
+func (w: *wbuf) u32(v: int) {
+    w.b.push((v >> 24 & 255)#u8)
+    w.b.push((v >> 16 & 255)#u8)
+    w.b.push((v >> 8 & 255)#u8)
+    w.b.push((v & 255)#u8)
+}
+
+func (w: *wbuf) u16(v: int) {
+    w.b.push((v >> 8 & 255)#u8)
+    w.b.push((v & 255)#u8)
+}
+
+func (w: *wbuf) byte(v: int) { w.b.push(v#u8) }
+
+func (w: *wbuf) cstr(s: string) {
+    w.raw(s#u8[])
+    w.b.push(0#u8)
+}
+
+func (w: *wbuf) raw(d: u8[]) {
+    if (len(d) < 16) {
+        for (x in d) { w.b.push(x) }
+    } else {
+        w.b = bytes.Concat(w.b, d)
+    }
+}
+
+func get32(b: u8[], i: int) : int {
+    v := (b[i]#int << 24) | (b[i + 1]#int << 16) | (b[i + 2]#int << 8) | b[i + 3]#int
+    if (v >= 2147483648) { v -= 4294967296 }
+    return v
+}
+
+func get16(b: u8[], i: int) : int { return (b[i]#int << 8) | b[i + 1]#int }
+
+func cstr_end(b: u8[], i: int) : int {
+    j := i
+    while (j < len(b) and b[j] != 0) { j++ }
+    return j
+}
+
+func msg(kind: string, body: u8[]) : u8[] {
+    m := wbuf{}
+    m.byte((kind#u8[])[0]#int)
+    m.u32(len(body) + 4)
+    m.raw(body)
+    return m.b
+}
+
+func (c: *Conn) send(data: u8[]) {
+    if (c.secure) {
+        _, e := c.t.WriteAll(data)
+        if (e != null) { error(e) }
+    } else {
+        _, e := c.raw.WriteAll(data)
+        if (e != null) { error(e) }
+    }
+}
+
+func (c: *Conn) fill() {
+    d : u8[] = []
+    if (c.secure) {
+        r, e := c.t.Read(_READ_CHUNK)
+        if (e != null) { error($"connection lost: %1", e.message, "db") }
+        d = r
+    } else {
+        r, e := c.raw.Read(_READ_CHUNK)
+        if (e != null) { error($"connection lost: %1", e.message, "db") }
+        d = r
+    }
+    if (c.pos >= len(c.buf)) {
+        c.buf = d
+    } else if (c.pos == 0) {
+        c.buf = bytes.Concat(c.buf, d)
+    } else {
+        c.buf = bytes.Concat(bytes.Slice(c.buf, c.pos, len(c.buf)), d)
+    }
+    c.pos = 0
+}
+
+type message {
+    kind: int
+    body: u8[]
+}
+
+func (c: *Conn) read() : message {
+    while (true) {
+        m, e := c.next()
+        if (e != null) { error(e) }
+        if (m.kind != 65) { return m }
+        c.keep(m)
+    }
+    return message{}
+}
+
+func (c: *Conn) ready() : bool {
+    have := len(c.buf) - c.pos
+    return have >= 5 and have >= get32(c.buf, c.pos + 1) + 1
+}
+
+func (c: *Conn) next() : message {
+    while (len(c.buf) - c.pos < 5) {
+        _, e := c.fill()
+        if (e != null) { error(e) }
+    }
+    n := get32(c.buf, c.pos + 1)
+    if (n < 4) { error("protocol error: bad message length", "db") }
+    while (len(c.buf) - c.pos < n + 1) {
+        _, e := c.fill()
+        if (e != null) { error(e) }
+    }
+    m := message{ kind: c.buf[c.pos]#int, body: bytes.Slice(c.buf, c.pos + 5, c.pos + 1 + n) }
+    c.pos += n + 1
+    return m
+}
+
+func error_text(body: u8[]) : string {
+    sev := ""
+    code := ""
+    text := ""
+    i := 0
+    while (i < len(body) and body[i] != 0) {
+        f := body[i]
+        e := cstr_end(body, i + 1)
+        v := bytes.Slice(body, i + 1, e)#string
+        if (f == 83) { sev = v }
+        if (f == 67) { code = v }
+        if (f == 77) { text = v }
+        i = e + 1
+    }
+    if (sev == "") { sev = "ERROR" }
+    return $"%sev: %text (SQLSTATE %code)"
+}

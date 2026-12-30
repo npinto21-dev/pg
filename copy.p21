@@ -1,0 +1,164 @@
+package pg@0.1
+
+use p21.db
+use p21.str
+use p21.bytes
+
+const _COPY_CHUNK := 65536
+
+func copy_fail(why: string) : u8[] {
+    w := wbuf{}
+    w.cstr(why)
+    return msg("f", w.b)
+}
+
+func (c: *Conn) send_or_drop(data: u8[]) {
+    _, e := c.send(data)
+    if (e != null) {
+        c.drop()
+        error(e)
+    }
+}
+
+func (c: *Conn) finish() : outcome {
+    _, se := c.send_or_drop(msg("S", []))
+    if (se != null) { error(se) }
+    o, e := c.collect()
+    if (e != null) { error(e) }
+    return o
+}
+
+func (c: *Conn) CopyIn(sql: string, next: func() : u8[]) : int {
+    if (c.closed) { error("pg: the connection is closed", "db") }
+    c.lock()
+    n, err := c.copy_in(sql, next)
+    c.unlock()
+    if (err != null) { error(err) }
+    return n
+}
+
+func (c: *Conn) copy_in(sql: string, next: func() : u8[]) : int {
+    _, se := c.send_or_drop(bytes.Join([parse_msg("", sql), bind_execute("", [], []), msg("H", [])]))
+    if (se != null) { error(se) }
+    while (true) {
+        m, e := c.read()
+        if (e != null) {
+            c.drop()
+            error(e)
+        }
+        if (m.kind == 71) { break }
+        if (m.kind == 69) {
+            _, fe := c.finish()
+            if (fe != null) { error(fe) }
+            error(error_text(m.body), "db")
+        }
+        if (m.kind == 67 or m.kind == 73) {
+            _, fe := c.finish()
+            if (fe != null) { error(fe) }
+            error("pg.CopyIn: the statement is not a COPY ... FROM STDIN", "db")
+        }
+    }
+    while (true) {
+        d, ne := next()
+        if (ne != null) {
+            _, xe := c.send_or_drop(copy_fail("cancelled by the client"))
+            if (xe != null) { error(xe) }
+            c.finish() else { }
+            error(ne)
+        }
+        if (len(d) == 0) { break }
+        _, xe := c.send_or_drop(msg("d", d))
+        if (xe != null) { error(xe) }
+    }
+    _, de := c.send_or_drop(msg("c", []))
+    if (de != null) { error(de) }
+    o, err := c.finish()
+    if (err != null) { error(err) }
+    return o.affected
+}
+
+func copy_field(v: db.Value) : string {
+    if (v.Kind == db.NULL) { return "\\N" }
+    s := value_text(v)
+    if (v.Kind == db.INTEGER or v.Kind == db.FLOAT) { return s }
+    if (str.Contains(s, "\\")) { s = str.Replace(s, "\\", "\\\\") }
+    if (str.Contains(s, "\t")) { s = str.Replace(s, "\t", "\\t") }
+    if (str.Contains(s, "\n")) { s = str.Replace(s, "\n", "\\n") }
+    if (str.Contains(s, "\r")) { s = str.Replace(s, "\r", "\\r") }
+    return s
+}
+
+func (c: *Conn) CopyRows(table: string, columns: string[], rows: (db.Value[])[]) : int {
+    names : string[] = []
+    for (p in str.Split(table, ".")) { names.push(db.QuoteIdent(p)) }
+    cols : string[] = []
+    for (x in columns) { cols.push(db.QuoteIdent(x)) }
+    for (i, r in rows) {
+        if (len(r) != len(columns)) { error($"pg.CopyRows: row %i has %1 values for %2 columns", len(r), len(columns), "db") }
+    }
+    at := 0
+    n, err := c.CopyIn($"COPY %1 (%2) FROM STDIN", str.Join(names, "."), str.Join(cols, ", "), func() : u8[] {
+        out : string[] = []
+        size := 0
+        while (at < len(rows) and size < _COPY_CHUNK) {
+            f : string[] = []
+            for (v in rows[at]) { f.push(copy_field(v)) }
+            line := str.Join(f, "\t") + "\n"
+            size += len(line)
+            out.push(line)
+            at++
+        }
+        return str.Join(out, "")#u8[]
+    })
+    if (err != null) { error(err) }
+    return n
+}
+
+func (c: *Conn) CopyOut(sql: string, sink: func(u8[])) : int {
+    if (c.closed) { error("pg: the connection is closed", "db") }
+    c.lock()
+    n, err := c.copy_out(sql, sink)
+    c.unlock()
+    if (err != null) { error(err) }
+    return n
+}
+
+func (c: *Conn) copy_out(sql: string, sink: func(u8[])) : int {
+    _, se := c.send_or_drop(bytes.Join([parse_msg("", sql), bind_execute("", [], []), msg("S", [])]))
+    if (se != null) { error(se) }
+    copying := false
+    n := 0
+    failure := ""
+    kind := "db"
+    while (true) {
+        m, e := c.read()
+        if (e != null) {
+            c.drop()
+            error(e)
+        }
+        if (m.kind == 72) { copying = true }
+        if (m.kind == 100 and failure == "") {
+            _, ke := sink(m.body)
+            if (ke != null) {
+                failure = ke.message
+                kind = ke.kind
+            }
+        }
+        if (m.kind == 71) {
+            _, xe := c.send_or_drop(bytes.Concat(copy_fail("not a COPY ... TO STDOUT"), msg("S", [])))
+            if (xe != null) { error(xe) }
+        }
+        if (m.kind == 67) {
+            parts := str.Split(bytes.Slice(m.body, 0, cstr_end(m.body, 0))#string, " ")
+            v, ve := str.ToInt(parts[len(parts) - 1])
+            if (ve == null) { n = v }
+        }
+        if (m.kind == 69 and failure == "") { failure = error_text(m.body) }
+        if (m.kind == 90) {
+            if (failure != "") { error(failure, kind) }
+            if (not copying) { error("pg.CopyOut: the statement is not a COPY ... TO STDOUT", "db") }
+            return n
+        }
+    }
+    return n
+}

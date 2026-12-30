@@ -1,0 +1,48 @@
+package pg@0.1
+
+use p21.net
+use p21.tls
+use p21.async
+
+const _PROTOCOL := 196608
+const _SSL_REQUEST := 80877103
+const _CANCEL_REQUEST := 80877102
+const _READ_CHUNK := 65536
+
+const _OID_BOOL := 16
+const _OID_BYTEA := 17
+const _OID_INT8 := 20
+const _OID_INT2 := 21
+const _OID_INT4 := 23
+const _OID_OID := 26
+const _OID_FLOAT4 := 700
+const _OID_FLOAT8 := 701
+
+type Conn {
+    raw: net.Conn
+    t: tls.Conn
+    secure: bool
+    buf: u8[]
+    pos: int
+    Params: map[string]string
+    nstmt: int
+    closed: bool
+    busy: bool
+    opts: options
+    pid: int
+    key: u8[]
+    notes: Notification[]
+}
+
+func (c: *Conn) lock() {
+    while (c.busy) { async.Sleep(1) else { } }
+    c.busy = true
+}
+
+func (c: *Conn) unlock() { c.busy = false }
+
+type Stmt {
+    c: *Conn
+    name: string
+    formats: int[]
+}

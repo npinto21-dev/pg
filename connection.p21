@@ -1,0 +1,319 @@
+package pg@0.1
+
+use p21.net
+use p21.tls
+use p21.str
+use p21.bytes
+use p21.crypto
+use p21.encoding
+
+type options {
+    host: string
+    port: int
+    user: string
+    password: string
+    database: string
+    sslmode: string
+    rootcert: string
+    binding: string
+}
+
+func unescape(s: string) : string {
+    if (not str.Contains(s, "%")) { return s }
+    b := s#u8[]
+    out : u8[] = []
+    i := 0
+    while (i < len(b)) {
+        if (b[i] == 37 and i + 2 < len(b)) {
+            h, e := encoding.FromHex(bytes.Slice(b, i + 1, i + 3)#string)
+            if (e == null) {
+                out.push(h[0])
+                i += 3
+                continue
+            }
+        }
+        out.push(b[i])
+        i++
+    }
+    return out#string
+}
+
+func parse_url(url: string) : options {
+    o := options{ host: "127.0.0.1", port: 5432, user: "postgres", sslmode: "prefer", binding: "prefer" }
+    rest := url
+    if (str.StartsWith(rest, "postgres://")) { rest = str.Sub(rest, 11, len(rest)) } else if (str.StartsWith(rest, "postgresql://")) {
+        rest = str.Sub(rest, 13, len(rest))
+    } else {
+        error("pg.Connect: the URL must start with postgres://", "db")
+    }
+    q := str.Index(rest, "?")
+    if (q >= 0) {
+        for (kv in str.Split(str.Sub(rest, q + 1, len(rest)), "&")) {
+            eq := str.Index(kv, "=")
+            if (eq < 0) { continue }
+            k := str.Sub(kv, 0, eq)
+            v := unescape(str.Sub(kv, eq + 1, len(kv)))
+            if (k == "sslmode") { o.sslmode = v }
+            if (k == "sslrootcert") { o.rootcert = v }
+            if (k == "channel_binding") { o.binding = v }
+        }
+        rest = str.Sub(rest, 0, q)
+    }
+    slash := str.Index(rest, "/")
+    if (slash >= 0) {
+        o.database = unescape(str.Sub(rest, slash + 1, len(rest)))
+        rest = str.Sub(rest, 0, slash)
+    }
+    at := -1
+    for (i := 0; i < len(rest); i++) {
+        if ((rest#u8[])[i] == 64) { at = i }
+    }
+    if (at >= 0) {
+        cred := str.Sub(rest, 0, at)
+        rest = str.Sub(rest, at + 1, len(rest))
+        colon := str.Index(cred, ":")
+        if (colon >= 0) {
+            o.user = unescape(str.Sub(cred, 0, colon))
+            o.password = unescape(str.Sub(cred, colon + 1, len(cred)))
+        } else {
+            o.user = unescape(cred)
+        }
+    }
+    colon := str.Index(rest, ":")
+    if (colon >= 0) {
+        p, perr := str.ToInt(str.Sub(rest, colon + 1, len(rest)))
+        if (perr != null) { error("pg.Connect: invalid port", "db") }
+        o.port = p
+        rest = str.Sub(rest, 0, colon)
+    }
+    if (rest != "") { o.host = rest }
+    if (o.database == "") { o.database = o.user }
+    if (o.binding != "disable" and o.binding != "prefer" and o.binding != "require") {
+        error($"pg.Connect: unsupported channel_binding \"%1\"", o.binding, "db")
+    }
+    if (o.binding == "require" and o.sslmode == "disable") { error("pg.Connect: channel_binding=require needs TLS", "db") }
+    if (o.sslmode != "disable" and o.sslmode != "prefer" and o.sslmode != "require" and o.sslmode != "verify-full") {
+        error($"pg.Connect: unsupported sslmode \"%1\"", o.sslmode, "db")
+    }
+    return o
+}
+
+func Connect(url: string) : Conn {
+    o, perr := parse_url(url)
+    if (perr != null) { error(perr) }
+    raw, derr := net.Dial(o.host, o.port)
+    if (derr != null) { error($"pg.Connect: %1", derr.message, "db") }
+    c := Conn{ raw: raw }
+    _, err := c.start(o)
+    if (err != null) {
+        c.drop()
+        error(err)
+    }
+    c.opts = o
+    c.opts.password = ""
+    return c
+}
+
+func (c: *Conn) Cancel() {
+    if (c.closed or len(c.key) == 0) { error("pg: there is no session to cancel", "db") }
+    raw, derr := net.Dial(c.opts.host, c.opts.port)
+    if (derr != null) { error($"pg.Cancel: %1", derr.message, "db") }
+    k := Conn{ raw: raw }
+    _, ne := k.negotiate(c.opts)
+    if (ne != null) {
+        k.drop()
+        error(ne)
+    }
+    w := wbuf{}
+    w.u32(12 + len(c.key))
+    w.u32(_CANCEL_REQUEST)
+    w.u32(c.pid)
+    w.raw(c.key)
+    _, se := k.send(w.b)
+    if (se == null) { k.fill() else { } }
+    k.drop()
+    if (se != null) { error(se) }
+}
+
+func (c: *Conn) negotiate(o: options) {
+    if (o.sslmode != "disable") {
+        req := wbuf{}
+        req.u32(8)
+        req.u32(_SSL_REQUEST)
+        _, e := c.send(req.b)
+        if (e != null) { error(e) }
+        ans, re := c.raw.Read(1)
+        if (re != null) { error($"pg.Connect: %1", re.message, "db") }
+        if (len(ans) == 1 and ans[0] == 83) {
+            ctx := tls.ClientContext()
+            if (o.sslmode == "verify-full") {
+                if (o.rootcert != "") {
+                    _, le := ctx.LoadCA(o.rootcert)
+                    if (le != null) { error(le) }
+                }
+            } else {
+                ctx.Insecure()
+            }
+            t, te := tls.Client(ctx, c.raw, o.host)
+            if (te != null) { error(te) }
+            c.t = t
+            _, he := c.t.Handshake()
+            if (he != null) { error($"pg.Connect: %1", he.message, "db") }
+            c.secure = true
+        } else if (o.sslmode == "require" or o.sslmode == "verify-full") {
+            error("pg.Connect: the server does not support TLS (sslmode requires it)", "db")
+        }
+    }
+}
+
+func (c: *Conn) start(o: options) {
+    _, ne := c.negotiate(o)
+    if (ne != null) { error(ne) }
+    body := wbuf{}
+    body.u32(_PROTOCOL)
+    body.cstr("user")
+    body.cstr(o.user)
+    body.cstr("database")
+    body.cstr(o.database)
+    body.cstr("client_encoding")
+    body.cstr("UTF8")
+    body.byte(0)
+    startup := wbuf{}
+    startup.u32(len(body.b) + 4)
+    startup.raw(body.b)
+    _, se := c.send(startup.b)
+    if (se != null) { error(se) }
+    _, ae := c.auth(o)
+    if (ae != null) { error(ae) }
+    while (true) {
+        m, e := c.read()
+        if (e != null) { error(e) }
+        if (m.kind == 83) {
+            ke := cstr_end(m.body, 0)
+            ve := cstr_end(m.body, ke + 1)
+            c.Params[bytes.Slice(m.body, 0, ke)#string] = bytes.Slice(m.body, ke + 1, ve)#string
+        }
+        if (m.kind == 75) {
+            c.pid = get32(m.body, 0)
+            c.key = bytes.Slice(m.body, 4, len(m.body))
+        }
+        if (m.kind == 69) { error(error_text(m.body), "db") }
+        if (m.kind == 90) { return }
+    }
+}
+
+func (c: *Conn) auth(o: options) {
+    while (true) {
+        m, e := c.read()
+        if (e != null) { error(e) }
+        if (m.kind == 69) { error(error_text(m.body), "db") }
+        if (m.kind != 82) { error("protocol error: expected authentication", "db") }
+        code := get32(m.body, 0)
+        if (code == 0) { return }
+        if (code == 3 or code == 5) {
+            if (o.binding == "require") { error("pg.Connect: channel_binding=require but the server asked for a password without SCRAM", "db") }
+        }
+        if (code == 3) {
+            p := wbuf{}
+            p.cstr(o.password)
+            _, se := c.send(msg("p", p.b))
+            if (se != null) { error(se) }
+            continue
+        }
+        if (code == 5) {
+            inner := encoding.Hex(crypto.MD5((o.password + o.user)#u8[]))
+            outer := encoding.Hex(crypto.MD5(bytes.Concat(inner#u8[], bytes.Slice(m.body, 4, 8))))
+            p := wbuf{}
+            p.cstr("md5" + outer)
+            _, se := c.send(msg("p", p.b))
+            if (se != null) { error(se) }
+            continue
+        }
+        if (code == 10) {
+            mechs := bytes.Slice(m.body, 4, len(m.body))#string
+            plus := c.secure and o.binding != "disable" and str.Contains(mechs, "SCRAM-SHA-256-PLUS")
+            if (o.binding == "require" and not plus) { error("pg.Connect: channel_binding=require but the server does not offer SCRAM-SHA-256-PLUS", "db") }
+            if (not str.Contains(mechs, "SCRAM-SHA-256")) { error($"unsupported SASL mechanisms: %mechs", "db") }
+            _, sce := c.scram(o.password, plus)
+            if (sce != null) { error(sce) }
+            continue
+        }
+        if (o.binding == "require") { error("pg.Connect: channel_binding=require but the server did not ask for SCRAM", "db") }
+        error($"unsupported authentication method %code", "db")
+    }
+}
+
+func (c: *Conn) scram(password: string, plus: bool) {
+    nonce := encoding.Base64(crypto.RandomBytes(18))
+    first_bare := "n=,r=" + nonce
+    gs2 := "n,,"
+    mech := "SCRAM-SHA-256"
+    cbdata : u8[] = []
+    if (plus) {
+        cbdata = c.t.EndPointHash()
+        if (len(cbdata) == 0) { error("SCRAM: cannot read the server certificate for channel binding", "db") }
+        gs2 = "p=tls-server-end-point,,"
+        mech = "SCRAM-SHA-256-PLUS"
+    } else if (c.secure) {
+        gs2 = "y,,"
+    }
+    first := gs2 + first_bare
+    init := wbuf{}
+    init.cstr(mech)
+    init.u32(len(first#u8[]))
+    init.raw(first#u8[])
+    _, se := c.send(msg("p", init.b))
+    if (se != null) { error(se) }
+    m, e := c.read()
+    if (e != null) { error(e) }
+    if (m.kind == 69) { error(error_text(m.body), "db") }
+    if (m.kind != 82 or get32(m.body, 0) != 11) { error("SCRAM: expected server-first-message", "db") }
+    server_first := bytes.Slice(m.body, 4, len(m.body))#string
+    rnonce := ""
+    salt64 := ""
+    iters := 0
+    for (part in str.Split(server_first, ",")) {
+        if (str.StartsWith(part, "r=")) { rnonce = str.Sub(part, 2, len(part)) }
+        if (str.StartsWith(part, "s=")) { salt64 = str.Sub(part, 2, len(part)) }
+        if (str.StartsWith(part, "i=")) {
+            n, ie := str.ToInt(str.Sub(part, 2, len(part)))
+            if (ie != null) { error("SCRAM: invalid iteration count", "db") }
+            iters = n
+        }
+    }
+    if (not str.StartsWith(rnonce, nonce) or salt64 == "" or iters < 1) { error("SCRAM: invalid server-first-message", "db") }
+    salt, be := encoding.FromBase64(salt64)
+    if (be != null) { error("SCRAM: invalid salt", "db") }
+    salted, pe := crypto.PBKDF2("sha256", password#u8[], salt, iters, 32)
+    if (pe != null) { error(pe) }
+    client_key := crypto.HmacSHA256(salted, "Client Key"#u8[])
+    stored := crypto.SHA256(client_key)
+    final_wo := "c=" + encoding.Base64(bytes.Concat(gs2#u8[], cbdata)) + ",r=" + rnonce
+    auth_msg := first_bare + "," + server_first + "," + final_wo
+    sig := crypto.HmacSHA256(stored, auth_msg#u8[])
+    proof : u8[] = []
+    for (i := 0; i < len(client_key); i++) { proof.push(client_key[i] ^ sig[i]) }
+    final := final_wo + ",p=" + encoding.Base64(proof)
+    _, fe := c.send(msg("p", final#u8[]))
+    if (fe != null) { error(fe) }
+    m2, e2 := c.read()
+    if (e2 != null) { error(e2) }
+    if (m2.kind == 69) { error(error_text(m2.body), "db") }
+    if (m2.kind != 82 or get32(m2.body, 0) != 12) { error("SCRAM: expected server-final-message", "db") }
+    server_key := crypto.HmacSHA256(salted, "Server Key"#u8[])
+    want := "v=" + encoding.Base64(crypto.HmacSHA256(server_key, auth_msg#u8[]))
+    got := bytes.Slice(m2.body, 4, len(m2.body))#string
+    if (not crypto.Equal(got#u8[], want#u8[])) { error("SCRAM: the server signature does not match", "db") }
+}
+
+func (c: *Conn) drop() {
+    if (c.closed) { return }
+    c.closed = true
+    if (c.secure) { c.t.Close() } else { c.raw.Close() }
+}
+
+func (c: *Conn) Close() {
+    if (c.closed) { return }
+    c.send(msg("X", [])) else {}
+    c.drop()
+}

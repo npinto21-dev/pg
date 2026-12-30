@@ -1,0 +1,81 @@
+package pg@0.1
+
+use p21.net
+use p21.db
+use p21.bytes
+use p21.time
+
+type Notification {
+    Channel: string
+    Payload: string
+    Pid: int
+}
+
+func (c: *Conn) keep(m: message) {
+    ce := cstr_end(m.body, 4)
+    pe := cstr_end(m.body, ce + 1)
+    c.notes.push(Notification{ Pid: get32(m.body, 0), Channel: bytes.Slice(m.body, 4, ce)#string, Payload: bytes.Slice(m.body, ce + 1, pe)#string })
+}
+
+func (c: *Conn) Listen(channel: string) {
+    _, e := c.Exec("LISTEN " + db.QuoteIdent(channel), [])
+    if (e != null) { error(e) }
+}
+
+func (c: *Conn) Unlisten(channel: string) {
+    _, e := c.Exec("UNLISTEN " + db.QuoteIdent(channel), [])
+    if (e != null) { error(e) }
+}
+
+func (c: *Conn) Notify(channel: string, payload: string) {
+    _, e := c.Exec("SELECT pg_notify($1, $2)", [db.Text(channel), db.Text(payload)])
+    if (e != null) { error(e) }
+}
+
+func (c: *Conn) WaitNotification(ms: int) : Notification {
+    if (c.closed) { error("pg: the connection is closed", "db") }
+    c.lock()
+    n, err := c.wait_note(ms)
+    c.unlock()
+    if (err != null) { error(err) }
+    return n
+}
+
+func (c: *Conn) wait_note(ms: int) : Notification {
+    limit := time.NowMs() + ms
+    while (len(c.notes) == 0) {
+        if (c.ready()) {
+            m, me := c.next()
+            if (me != null) {
+                c.drop()
+                error(me)
+            }
+            if (m.kind == 65) { c.keep(m) }
+            if (m.kind == 69) {
+                c.drop()
+                error(error_text(m.body), "db")
+            }
+            continue
+        }
+        left := -1
+        if (ms >= 0) {
+            left = limit - time.NowMs()
+            if (left < 0) { left = 0 }
+        }
+        if (not (c.secure and c.t.Pending())) {
+            ev, we := c.raw.Wait(net.READ, left)
+            if (we != null) { error(we) }
+            if (ev == 0) { error("pg: no notification in time", "timeout") }
+        }
+        _, fe := c.fill()
+        if (fe != null) {
+            c.drop()
+            error(fe)
+        }
+    }
+    n := c.notes[0]
+    rest : Notification[] = []
+    for (i := 1; i < len(c.notes); i++) { rest.push(c.notes[i]) }
+    c.notes = rest
+    return n
+}

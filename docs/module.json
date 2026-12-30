@@ -1,0 +1,563 @@
+{
+  "schema": 1,
+  "module": {
+    "name": "pg",
+    "version": "0.1",
+    "imports": [
+      "p21.net",
+      "p21.tls",
+      "p21.str",
+      "p21.bytes",
+      "p21.crypto",
+      "p21.encoding",
+      "p21.db",
+      "p21.meta",
+      "p21.json",
+      "p21.time",
+      "p21.async"
+    ],
+    "interface": "54495322df921a08"
+  },
+  "topics": [
+    {
+      "id": "index",
+      "title": "Getting started",
+      "order": 1,
+      "sections": [
+        {
+          "title": "",
+          "body": "`pg` speaks the PostgreSQL protocol directly, without libpq. While it waits for the\nserver, the other tasks of the program keep running. Values and results come from\n`p21.db`, in the standard library, and are the same for every database package.\n\nAdd the import, then run `p21c mod tidy .` to download the package and pin its\nversion in `p21.lock`.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://ana:secret@127.0.0.1:5432/shop?sslmode=verify-full\", 10)\n    pool.Exec(\"INSERT INTO items (name) VALUES ($1)\", [db.Text(\"pen\")])\n    for (row in pool.Query(\"SELECT id, name FROM items\", []).Rows) { @\"%1 %2\", row[0].Int(), row[1].Str() }\n    pool.Close()\n}\n```\n\nErrors have the kind `db`. Those of the server carry the code:\n`ERROR: duplicate key value (SQLSTATE 23505)`. After one, the connection remains usable.",
+          "symbols": []
+        },
+        {
+          "title": "Types",
+          "body": "| PostgreSQL | `db.Value` |\n|---|---|\n| `int2`, `int4`, `int8`, `oid` | integer |\n| `float4`, `float8` | float |\n| `bool` | integer 0 or 1; read it with `Bool()` |\n| `bytea` | bytes |\n| the others: `numeric`, dates, `json`, `uuid`, ... | text |",
+          "symbols": []
+        },
+        {
+          "title": "Code that works with any database",
+          "body": "`*pg.Conn` and `*pg.Pool` satisfy the interface `db.Conn`. A function that receives\n`db.Conn` does not depend on this package. The SQL still has to suit both databases:\nPostgreSQL writes parameters as `$1`, SQLite as `?`.\n\n```p21\nuse p21.db\n\nfunc count(c: db.Conn) : int { return c.Query(\"SELECT count(*) FROM items\", []).Rows[0][0].Int() }\n```",
+          "symbols": []
+        }
+      ]
+    },
+    {
+      "id": "pool",
+      "title": "Pool",
+      "order": 2,
+      "sections": [
+        {
+          "title": "",
+          "body": "A service uses a pool: each operation takes a free connection and returns it.",
+          "symbols": []
+        },
+        {
+          "title": "NewPool",
+          "body": "Creates a pool. The connections open when they are needed; only an invalid address\nfails here.\n\n- `url` — the address, as in `Connect`.\n- `max` — the most connections open at once. Beyond it, tasks wait for a free one.",
+          "symbols": [
+            "NewPool"
+          ]
+        },
+        {
+          "title": "Pool",
+          "body": "A set of connections, shared by every task.\n\n- `MaxIdleMs` — a connection unused for longer than this is replaced before the next use. 60000 at the start; some hosted servers close idle connections.",
+          "symbols": [
+            "Pool"
+          ]
+        },
+        {
+          "title": "Pool.Query",
+          "body": "Runs a statement and returns every row.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order. They are never joined to the SQL, which prevents injection.\n\n```p21\nfound := pool.Query(\"SELECT name FROM items WHERE id = $1\", [db.Int(1)])\nif (len(found.Rows) > 0) { @found.Get(0, \"name\").Str() }\n```",
+          "symbols": [
+            "Pool.Query"
+          ]
+        },
+        {
+          "title": "Pool.Exec",
+          "body": "Runs a statement and returns the number of rows affected.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.",
+          "symbols": [
+            "Pool.Exec"
+          ]
+        },
+        {
+          "title": "Pool.Tx",
+          "body": "Runs a function inside a transaction, on a connection of its own. It commits when the\nfunction ends, and rolls back when it raises an error, which reaches the caller.\n\n- `f` — receives the connection. Use that one, not the pool, for everything in the transaction.\n\n```p21\npool.Tx(func(c: *pg.Conn) {\n    _, err := c.Exec(\"UPDATE accounts SET balance = balance - 10 WHERE id = $1\", [db.Int(1)])\n    if (err != null) { error(err) }\n    _, err2 := c.Exec(\"UPDATE accounts SET balance = balance + 10 WHERE id = $1\", [db.Int(2)])\n    if (err2 != null) { error(err2) }\n})\n```",
+          "symbols": [
+            "Pool.Tx"
+          ]
+        },
+        {
+          "title": "Pool.Stats",
+          "body": "The number of open and free connections and the maximum, as text.",
+          "symbols": [
+            "Pool.Stats"
+          ]
+        },
+        {
+          "title": "Pool.Close",
+          "body": "Closes the free connections; those in use close when they are returned.",
+          "symbols": [
+            "Pool.Close"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "connection",
+      "title": "Connection",
+      "order": 3,
+      "sections": [
+        {
+          "title": "",
+          "body": "One connection runs one statement at a time; other tasks wait for their turn. Use one\ndirectly for `LISTEN`, `COPY` or a script, and a pool for the rest.",
+          "symbols": []
+        },
+        {
+          "title": "Connect",
+          "body": "Connects and authenticates, with SCRAM-SHA-256, MD5 or a plain password, as the server asks.\n\n- `url` — `postgres://user:password@host:port/database?option=value`. Write special characters as in any URL: `@` is `%40`.\n\n| Option | Values |\n|---|---|\n| `sslmode` | `prefer` (default): TLS if the server has it; `disable`; `require`: TLS without checking the certificate; `verify-full`: TLS with the certificate and the name checked |\n| `sslrootcert` | file with the certificate authority, for `verify-full` with a private one |\n| `channel_binding` | `prefer` (default), `disable`, `require`: ties the authentication to the certificate of the server |\n\nUse `verify-full` across a network: the other modes do not detect a false server.\n\n```p21\nc := pg.Connect(\"postgres://ana:secret@db.example.com/shop?sslmode=verify-full\")\n@\"%1, TLS: %2\", c.ServerVersion(), c.Secure()\nc.Close()\n```",
+          "symbols": [
+            "Connect"
+          ]
+        },
+        {
+          "title": "Conn",
+          "body": "A connection.\n\n- `Params` — what the server reports about itself, such as `server_version` and `TimeZone`.",
+          "symbols": [
+            "Conn"
+          ]
+        },
+        {
+          "title": "Conn.Query",
+          "body": "Runs a statement and returns every row, also from `INSERT ... RETURNING`.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.",
+          "symbols": [
+            "Conn.Query"
+          ]
+        },
+        {
+          "title": "Conn.Exec",
+          "body": "Runs a statement and returns the number of rows affected.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.",
+          "symbols": [
+            "Conn.Exec"
+          ]
+        },
+        {
+          "title": "Conn.Begin, Conn.Commit, Conn.Rollback",
+          "body": "Start, keep and undo a transaction. They do not reserve the connection: when several\ntasks share it, use `Pool.Tx`.",
+          "symbols": [
+            "Conn.Begin",
+            "Conn.Commit",
+            "Conn.Rollback"
+          ]
+        },
+        {
+          "title": "Conn.Cancel",
+          "body": "Interrupts the statement in progress. Call it from another task: the statement fails\nwith SQLSTATE 57014 and the connection remains usable.\n\n```p21\nreport := spawn(func() : db.Result { return conn.Query(\"SELECT pg_sleep(60)\", []) })\nconn.Cancel()\n_, err := await(report)\n```",
+          "symbols": [
+            "Conn.Cancel"
+          ]
+        },
+        {
+          "title": "Conn.ServerVersion",
+          "body": "The version of the server, such as `17.6`.",
+          "symbols": [
+            "Conn.ServerVersion"
+          ]
+        },
+        {
+          "title": "Conn.Secure",
+          "body": "Tells whether the connection uses TLS.",
+          "symbols": [
+            "Conn.Secure"
+          ]
+        },
+        {
+          "title": "Conn.Close",
+          "body": "Ends the session.",
+          "symbols": [
+            "Conn.Close"
+          ]
+        },
+        {
+          "title": "Conn.Prepare",
+          "body": "Analyses a statement once on the server, to run it many times.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n\n```p21\ninsert := conn.Prepare(\"INSERT INTO items (name) VALUES ($1)\")\nfor (name in [\"pen\", \"ink\"]) { insert.Exec([db.Text(name)]) }\ninsert.Close()\n```",
+          "symbols": [
+            "Conn.Prepare"
+          ]
+        },
+        {
+          "title": "Stmt",
+          "body": "A prepared statement, valid only on its connection.",
+          "symbols": []
+        },
+        {
+          "title": "Stmt.Query",
+          "body": "Runs the statement and returns every row.\n\n- `args` — the values, in order.",
+          "symbols": [
+            "Stmt.Query"
+          ]
+        },
+        {
+          "title": "Stmt.Exec",
+          "body": "Runs the statement and returns the number of rows affected.\n\n- `args` — the values, in order.",
+          "symbols": [
+            "Stmt.Exec"
+          ]
+        },
+        {
+          "title": "Stmt.Close",
+          "body": "Releases the statement on the server.",
+          "symbols": [
+            "Stmt.Close"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "copy",
+      "title": "Loading and extracting many rows",
+      "order": 4,
+      "sections": [
+        {
+          "title": "",
+          "body": "`COPY` is much faster than one `INSERT` per row. It is all or nothing: any error leaves\nno rows. The functions given to `CopyIn` and `CopyOut` cannot use the same connection.",
+          "symbols": []
+        },
+        {
+          "title": "Conn.CopyRows",
+          "body": "Inserts rows and returns how many.\n\n- `table` — `table` or `schema.table`.\n- `columns` — the names of the columns.\n- `rows` — the values of each row, in the order of the columns.\n\n```p21\nconn.CopyRows(\"shop.items\", [\"name\", \"price\"], [[db.Text(\"pen\"), db.Float(1.5)], [db.Text(\"ink\"), db.Null()]])\n```",
+          "symbols": [
+            "Conn.CopyRows"
+          ]
+        },
+        {
+          "title": "Conn.CopyIn",
+          "body": "Sends data already in a `COPY` format and returns the number of rows.\n\n- `sql` — a `COPY ... FROM STDIN` statement.\n- `next` — returns the next block of data, or an empty array at the end. An error cancels everything.\n\n```p21\nblocks := [\"1,pen\\n\", \"2,ink\\n\"]\nconn.CopyIn(\"COPY items FROM STDIN (FORMAT csv)\", func() : u8[] {\n    if (len(blocks) == 0) { return [] }\n    return blocks.pop()#u8[]\n})\n```",
+          "symbols": [
+            "Conn.CopyIn"
+          ]
+        },
+        {
+          "title": "Conn.CopyOut",
+          "body": "Receives data in a `COPY` format and returns the number of rows.\n\n- `sql` — a `COPY ... TO STDOUT` statement.\n- `sink` — receives each block of data.\n\n```p21\nconn.CopyOut(\"COPY items TO STDOUT (FORMAT csv)\", func(block: u8[]) { @block#string })\n```",
+          "symbols": [
+            "Conn.CopyOut"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "notifications",
+      "title": "Notifications",
+      "order": 5,
+      "sections": [
+        {
+          "title": "",
+          "body": "PostgreSQL delivers short messages between sessions. Nothing is stored: a program that\nis not listening loses them.\n\n```p21\nconn.Listen(\"orders\")\nwhile (true) {\n    note, err := conn.WaitNotification(30000)\n    if (err != null and err.kind == \"timeout\") { continue }\n    if (err != null) { error(err) }\n    @\"%note.Channel: %note.Payload\"\n}\n```",
+          "symbols": []
+        },
+        {
+          "title": "Conn.Listen, Conn.Unlisten",
+          "body": "Start and stop receiving the messages of a channel. Keep one connection just for this.\n\n- `channel` — the name of the channel.",
+          "symbols": [
+            "Conn.Listen",
+            "Conn.Unlisten"
+          ]
+        },
+        {
+          "title": "Conn.Notify",
+          "body": "Sends a message. Inside a transaction, it leaves only on commit.\n\n- `channel` — the name of the channel.\n- `payload` — the text, up to about 8000 bytes.",
+          "symbols": [
+            "Conn.Notify"
+          ]
+        },
+        {
+          "title": "Conn.WaitNotification",
+          "body": "Waits for the next message. While it waits, other statements on this connection wait too.\nFails with the kind `timeout` when none arrives in time.\n\n- `ms` — the longest wait in milliseconds; -1 waits forever.",
+          "symbols": [
+            "Conn.WaitNotification"
+          ]
+        },
+        {
+          "title": "Notification",
+          "body": "A message received.\n\n- `Channel` — the channel.\n- `Payload` — the text.\n- `Pid` — the server process of the session that sent it.",
+          "symbols": [
+            "Notification"
+          ]
+        }
+      ]
+    }
+  ],
+  "symbols": [
+    {
+      "name": "Notification",
+      "kind": "type",
+      "signature": "type Notification {\n    Channel: string\n    Payload: string\n    Pid: int\n}",
+      "members": [
+        "Channel",
+        "Payload",
+        "Pid"
+      ],
+      "topic": "notifications"
+    },
+    {
+      "name": "Pool",
+      "kind": "type",
+      "signature": "type Pool {\n    MaxIdleMs: int\n}",
+      "members": [
+        "MaxIdleMs"
+      ],
+      "topic": "pool"
+    },
+    {
+      "name": "Conn",
+      "kind": "type",
+      "signature": "type Conn {\n    Params: map[string]string\n}",
+      "members": [
+        "Params"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "Connect",
+      "kind": "function",
+      "signature": "func Connect(url: string) : Conn",
+      "members": [
+        "url"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "NewPool",
+      "kind": "function",
+      "signature": "func NewPool(url: string, max: int) : Pool",
+      "members": [
+        "url",
+        "max"
+      ],
+      "topic": "pool"
+    },
+    {
+      "name": "Conn.Cancel",
+      "kind": "method",
+      "signature": "func (*Conn) Cancel()",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Close",
+      "kind": "method",
+      "signature": "func (*Conn) Close()",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.CopyIn",
+      "kind": "method",
+      "signature": "func (*Conn) CopyIn(sql: string, next: func() : u8[]) : int",
+      "members": [
+        "sql",
+        "next"
+      ],
+      "topic": "copy"
+    },
+    {
+      "name": "Conn.CopyRows",
+      "kind": "method",
+      "signature": "func (*Conn) CopyRows(table: string, columns: string[], rows: db.Value[][]) : int",
+      "members": [
+        "table",
+        "columns",
+        "rows"
+      ],
+      "topic": "copy"
+    },
+    {
+      "name": "Conn.CopyOut",
+      "kind": "method",
+      "signature": "func (*Conn) CopyOut(sql: string, sink: func(u8[])) : int",
+      "members": [
+        "sql",
+        "sink"
+      ],
+      "topic": "copy"
+    },
+    {
+      "name": "Conn.Listen",
+      "kind": "method",
+      "signature": "func (*Conn) Listen(channel: string)",
+      "members": [
+        "channel"
+      ],
+      "topic": "notifications"
+    },
+    {
+      "name": "Conn.Unlisten",
+      "kind": "method",
+      "signature": "func (*Conn) Unlisten(channel: string)",
+      "members": [
+        "channel"
+      ],
+      "topic": "notifications"
+    },
+    {
+      "name": "Conn.Notify",
+      "kind": "method",
+      "signature": "func (*Conn) Notify(channel: string, payload: string)",
+      "members": [
+        "channel",
+        "payload"
+      ],
+      "topic": "notifications"
+    },
+    {
+      "name": "Conn.WaitNotification",
+      "kind": "method",
+      "signature": "func (*Conn) WaitNotification(ms: int) : Notification",
+      "members": [
+        "ms"
+      ],
+      "topic": "notifications"
+    },
+    {
+      "name": "Pool.Query",
+      "kind": "method",
+      "signature": "func (*Pool) Query(sql: string, args: db.Value[]) : db.Result",
+      "members": [
+        "sql",
+        "args"
+      ],
+      "topic": "pool"
+    },
+    {
+      "name": "Pool.Exec",
+      "kind": "method",
+      "signature": "func (*Pool) Exec(sql: string, args: db.Value[]) : int",
+      "members": [
+        "sql",
+        "args"
+      ],
+      "topic": "pool"
+    },
+    {
+      "name": "Pool.Tx",
+      "kind": "method",
+      "signature": "func (*Pool) Tx(f: func(*Conn))",
+      "members": [
+        "f"
+      ],
+      "topic": "pool"
+    },
+    {
+      "name": "Pool.Stats",
+      "kind": "method",
+      "signature": "func (Pool) Stats() : string",
+      "members": [],
+      "topic": "pool"
+    },
+    {
+      "name": "Pool.Close",
+      "kind": "method",
+      "signature": "func (*Pool) Close()",
+      "members": [],
+      "topic": "pool"
+    },
+    {
+      "name": "Conn.Query",
+      "kind": "method",
+      "signature": "func (*Conn) Query(sql: string, args: db.Value[]) : db.Result",
+      "members": [
+        "sql",
+        "args"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Exec",
+      "kind": "method",
+      "signature": "func (*Conn) Exec(sql: string, args: db.Value[]) : int",
+      "members": [
+        "sql",
+        "args"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Prepare",
+      "kind": "method",
+      "signature": "func (*Conn) Prepare(sql: string) : Stmt",
+      "members": [
+        "sql"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "Stmt.Query",
+      "kind": "method",
+      "signature": "func (Stmt) Query(args: db.Value[]) : db.Result",
+      "members": [
+        "args"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "Stmt.Exec",
+      "kind": "method",
+      "signature": "func (Stmt) Exec(args: db.Value[]) : int",
+      "members": [
+        "args"
+      ],
+      "topic": "connection"
+    },
+    {
+      "name": "Stmt.Close",
+      "kind": "method",
+      "signature": "func (Stmt) Close()",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Begin",
+      "kind": "method",
+      "signature": "func (*Conn) Begin()",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Commit",
+      "kind": "method",
+      "signature": "func (*Conn) Commit()",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Rollback",
+      "kind": "method",
+      "signature": "func (*Conn) Rollback()",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.ServerVersion",
+      "kind": "method",
+      "signature": "func (Conn) ServerVersion() : string",
+      "members": [],
+      "topic": "connection"
+    },
+    {
+      "name": "Conn.Secure",
+      "kind": "method",
+      "signature": "func (Conn) Secure() : bool",
+      "members": [],
+      "topic": "connection"
+    }
+  ],
+  "settings": [],
+  "changes": [
+    {
+      "version": "0.1",
+      "items": [
+        "First version as a separate package. It was `p21.pg` in the standard library."
+      ]
+    }
+  ]
+}

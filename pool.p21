@@ -1,0 +1,106 @@
+package pg@0.1
+
+use p21.db
+use p21.async
+use p21.time
+
+type pooled {
+    c: Conn
+    since: int
+}
+
+type Pool {
+    url: string
+    max: int
+    open: int
+    idle: pooled[]
+    MaxIdleMs: int
+    closed: bool
+}
+
+func NewPool(url: string, max: int) : Pool {
+    _, perr := parse_url(url)
+    if (perr != null) { error(perr) }
+    n := max
+    if (n < 1) { n = 1 }
+    return Pool{ url: url, max: n, MaxIdleMs: 60000 }
+}
+
+func (p: *Pool) get() : Conn {
+    while (true) {
+        if (p.closed) { error("pg: the pool is closed", "db") }
+        now := time.NowMs()
+        while (len(p.idle) > 0) {
+            e := p.idle.pop()
+            if (now - e.since <= p.MaxIdleMs and not e.c.closed) { return e.c }
+            e.c.Close()
+            p.open--
+        }
+        if (p.open < p.max) {
+            p.open++
+            c, err := Connect(p.url)
+            if (err != null) {
+                p.open--
+                error(err)
+            }
+            return c
+        }
+        async.Sleep(1) else { error("pg: cancelled while waiting for a connection", "cancelled") }
+    }
+    return Conn{}
+}
+
+func (p: *Pool) put(c: Conn) {
+    if (c.closed or p.closed) {
+        if (not c.closed) { c.Close() }
+        p.open--
+        return
+    }
+    p.idle.push(pooled{ c: c, since: time.NowMs() })
+}
+
+func (p: *Pool) Query(sql: string, args: db.Value[]) : db.Result {
+    c, gerr := p.get()
+    if (gerr != null) { error(gerr) }
+    rs, err := c.Query(sql, args)
+    p.put(c)
+    if (err != null) { error(err) }
+    return rs
+}
+
+func (p: *Pool) Exec(sql: string, args: db.Value[]) : int {
+    c, gerr := p.get()
+    if (gerr != null) { error(gerr) }
+    n, err := c.Exec(sql, args)
+    p.put(c)
+    if (err != null) { error(err) }
+    return n
+}
+
+func (p: *Pool) Tx(f: func(*Conn)) {
+    c, gerr := p.get()
+    if (gerr != null) { error(gerr) }
+    _, be := c.Begin()
+    if (be != null) {
+        p.put(c)
+        error(be)
+    }
+    _, ferr := f(&c)
+    if (ferr != null) {
+        c.Rollback() else { }
+        p.put(c)
+        error(ferr)
+    }
+    _, ce := c.Commit()
+    p.put(c)
+    if (ce != null) { error(ce) }
+}
+
+func (p: Pool) Stats() : string { return $"open=%1 idle=%2 max=%3", p.open, len(p.idle), p.max }
+
+func (p: *Pool) Close() {
+    p.closed = true
+    for (e in p.idle) { e.c.Close() }
+    p.open -= len(p.idle)
+    p.idle = []
+}

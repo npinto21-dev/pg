@@ -1,0 +1,45 @@
+secure: true, version 17: true
+channel binding: 1
+channel binding without TLS: true
+inserted: 2
+["id", "nome", "preco", "qtd", "ok", "dados", "x"]
+1 | café 'aspas' "x" | 19.99 | 3 | true | 3 | 1.25
+2 | b |  | 0 | false | 0 | 2.5
+null preco: true, blob[1]: 255
+returning: 3
+updated: 3
+injection: 0
+error: ERROR: relation "nao_existe" does not exist (SQLSTATE 42P01)
+after error: 42
+after rollback: 3
+prepared: 10100
+rows: 20000 last=20000
+tasks: 1 2
+bad password: true
+shared conn: 450
+pool: 2800 open=4 idle=4 max=4
+tx: 2 rollback=desistir
+after idle: 7 open=1 idle=1 max=4
+binary: 17 of 17; -32768 -9223372036854775808 1.1 [0, 255, 16]
+copy rows: 30002
+copy check: 30000
+copy escapes: true null=true true 0.1
+copy none: 0
+copy out: 3
+1,linha 1;2,linha 2;3,linha 3;
+copy in: 2
+copy aborted: io disco avariado
+copy bad data: true
+copy bad table: true
+wrong statement: true true true true true
+sink error: io; row size: pg.CopyRows: row 0 has 1 values for 2 columns
+after copy: 30004
+cancelled: true
+after cancel: 5
+no note: timeout
+notes: um dois Canal "a" true
+waiting: três
+unlisten: timeout
+terminated: db true
+through db.Conn: 9
+p21: live strings at exit: 0, live arrays: 0, live objects: 0
