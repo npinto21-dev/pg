@@ -187,7 +187,9 @@
         {
           "title": "Stmt",
           "body": "A prepared statement, valid only on its connection.",
-          "symbols": []
+          "symbols": [
+            "Stmt"
+          ]
         },
         {
           "title": "Stmt.Query",
@@ -315,6 +317,13 @@
       "members": [
         "Params"
       ],
+      "topic": "connection"
+    },
+    {
+      "name": "Stmt",
+      "kind": "type",
+      "signature": "type Stmt { }",
+      "members": [],
       "topic": "connection"
     },
     {
