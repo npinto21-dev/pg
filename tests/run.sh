@@ -38,4 +38,10 @@ for m in vm native; do
     if cmp -s "$W/$m.out" "$ROOT/tests/expected.txt"; then echo "ok   pg [$m]"
     else echo "FAIL pg [$m]"; diff "$ROOT/tests/expected.txt" "$W/$m.out"; fail=1; fi
 done
+P21DOC=${P21DOC:-$(dirname "$P21C")/p21doc}
+if [ -x "$P21DOC" ]; then
+    sql "CREATE ROLE postgres SUPERUSER LOGIN PASSWORD 'secret'"
+    if env -u P21_DEBUG_MEM P21C="$P21C" P21DOC_PORTS=5432="$PORT" "$P21DOC" check "$ROOT" >"$W/doc.out" 2>&1; then echo "ok   pg [examples]"
+    else echo "FAIL pg [examples]"; cat "$W/doc.out"; fail=1; fi
+fi
 exit $fail

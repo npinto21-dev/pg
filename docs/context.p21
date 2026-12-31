@@ -1,6 +1,0 @@
-use p21.db
-use p21l.pg
-
-func example(conn: *pg.Conn, pool: *pg.Pool) {
-{{code}}
-}

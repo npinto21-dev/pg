@@ -26,7 +26,7 @@
       "sections": [
         {
           "title": "",
-          "body": "`pg` speaks the PostgreSQL protocol directly, without libpq. While it waits for the\nserver, the other tasks of the program keep running. Values and results come from\n`p21.db`, in the standard library, and are the same for every database package.\n\nAdd the import, then run `p21c mod tidy .` to download the package and pin its\nversion in `p21.lock`.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://brigitte:secret@127.0.0.1:5432/shop?sslmode=verify-full\", 10)\n    pool.Exec(\"INSERT INTO items (name) VALUES ($1)\", [db.Text(\"pen\")])\n    for (row in pool.Query(\"SELECT id, name FROM items\", []).Rows) { @\"%1 %2\", row[0].Int(), row[1].Str() }\n    pool.Close()\n}\n```\n\nErrors have the kind `db`. Those of the server carry the code:\n`ERROR: duplicate key value (SQLSTATE 23505)`. After one, the connection remains usable.",
+          "body": "`pg` speaks the PostgreSQL protocol directly, without libpq. While it waits for the\nserver, the other tasks of the program keep running. Values and results come from\n`p21.db`, in the standard library, and are the same for every database package.\n\nAdd the import, then run `p21c mod tidy .` to download the package and pin its\nversion in `p21.lock`.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 10)\n    pool.Exec(\"DROP TABLE IF EXISTS doc_items\", [])\n    pool.Exec(\"CREATE TABLE doc_items (id serial PRIMARY KEY, name text)\", [])\n    pool.Exec(\"INSERT INTO doc_items (name) VALUES ($1)\", [db.Text(\"pen\")])\n    for (row in pool.Query(\"SELECT id, name FROM doc_items\", []).Rows) { @\"%1 %2\", row[0].Int(), row[1].Str() }\n    pool.Close()\n}\n```\n\n```output\n1 pen\n```\n\nAcross a network, add `?sslmode=verify-full` to the address: see [Connection](connection.md).\n\nErrors have the kind `db`. Those of the server carry the code:\n`ERROR: duplicate key value (SQLSTATE 23505)`. After one, the connection remains usable.\n\nThe examples of this documentation are complete. To try one, save it as `main.p21` in an empty folder and run\n`p21c mod tidy .` once. Then use the commands below it, or `p21c run main.p21` when there are none. A line that ends in `&` leaves the program running: wait for it to start before the next line, and\nstop it with `kill %1`.\nThey expect PostgreSQL on port 5432, with the user `postgres` and the password `secret`.",
           "symbols": []
         },
         {
@@ -36,7 +36,7 @@
         },
         {
           "title": "Code that works with any database",
-          "body": "`*pg.Conn` and `*pg.Pool` satisfy the interface `db.Conn`. A function that receives\n`db.Conn` does not depend on this package. The SQL still has to suit both databases:\nPostgreSQL writes parameters as `$1`, SQLite as `?`.\n\n```p21\nuse p21.db\n\nfunc count(c: db.Conn) : int { return c.Query(\"SELECT count(*) FROM items\", []).Rows[0][0].Int() }\n```",
+          "body": "`*pg.Conn` and `*pg.Pool` satisfy the interface `db.Conn`. A function that receives\n`db.Conn` does not depend on this package. The SQL still has to suit both databases:\nPostgreSQL writes parameters as `$1`, SQLite as `?`.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc count(c: db.Conn) : int { return c.Query(\"SELECT count(*) FROM pg_database WHERE datname = 'postgres'\", []).Rows[0][0].Int() }\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    @count(&conn)\n    conn.Close()\n}\n```\n\n```output\n1\n```",
           "symbols": []
         }
       ]
@@ -53,49 +53,49 @@
         },
         {
           "title": "NewPool",
-          "body": "Creates a pool. The connections open when they are needed; only an invalid address\nfails here.\n\n- `url` — the address, as in `Connect`.\n- `max` — the most connections open at once. Beyond it, tasks wait for a free one.",
+          "body": "Creates a pool. The connections open when they are needed; only an invalid address\nfails here.\n\n- `url` — the address, as in `Connect`.\n- `max` — the most connections open at once. Beyond it, tasks wait for a free one.\n\n### Example: The first connection\n\nCreating the pool does not connect. The first query does.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 10)\n    @pool.Stats()\n    @pool.Query(\"SELECT 1 + 1\", []).Rows[0][0].Int()\n    @pool.Stats()\n    pool.Close()\n}\n```\n\n```output\nopen=0 idle=0 max=10\n2\nopen=1 idle=1 max=10\n```",
           "symbols": [
             "NewPool"
           ]
         },
         {
           "title": "Pool",
-          "body": "A set of connections, shared by every task.\n\n- `MaxIdleMs` — a connection unused for longer than this is replaced before the next use. 60000 at the start; some hosted servers close idle connections.",
+          "body": "A set of connections, shared by every task.\n\n- `MaxIdleMs` — a connection unused for longer than this is replaced before the next use. 60000 at the start; some hosted servers close idle connections.\n\n### Example: Ten tasks, three connections\n\nTasks wait for a free connection. They do not fail.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 3)\n    pool.MaxIdleMs = 30000\n    work : task[int][] = []\n    for (i := 1; i <= 10; i++) {\n        n := i\n        work.push(spawn(func() : int { return pool.Query(\"SELECT $1::int * 2\", [db.Int(n)]).Rows[0][0].Int() }))\n    }\n    @await(work)\n    @pool.Stats()\n    pool.Close()\n}\n```\n\n```output\n[2, 4, 6, 8, 10, 12, 14, 16, 18, 20]\nopen=3 idle=3 max=3\n```",
           "symbols": [
             "Pool"
           ]
         },
         {
           "title": "Pool.Query",
-          "body": "Runs a statement and returns every row.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order. They are never joined to the SQL, which prevents injection.\n\n```p21\nfound := pool.Query(\"SELECT name FROM items WHERE id = $1\", [db.Int(1)])\nif (len(found.Rows) > 0) { @found.Get(0, \"name\").Str() }\n```",
+          "body": "Runs a statement and returns every row.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order. They are never joined to the SQL, which prevents injection.\n\n### Example: Finding by name, safely\n\nThe second name tries to change the query. It is only a name that nobody has.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc price(pool: *pg.Pool, name: string) : string {\n    r := pool.Query(\"SELECT price FROM doc_query WHERE name = $1\", [db.Text(name)])\n    if (len(r.Rows) == 0) { return \"we do not have it\" }\n    return r.Get(0, \"price\").Str()\n}\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 10)\n    pool.Exec(\"DROP TABLE IF EXISTS doc_query\", [])\n    pool.Exec(\"CREATE TABLE doc_query (name text, price numeric)\", [])\n    pool.Exec(\"INSERT INTO doc_query VALUES ('pen', 1.50)\", [])\n    @price(&pool, \"pen\")\n    @price(&pool, \"x' OR '1'='1\")\n    pool.Exec(\"DROP TABLE doc_query\", [])\n    pool.Close()\n}\n```\n\n```output\n1.50\nwe do not have it\n```",
           "symbols": [
             "Pool.Query"
           ]
         },
         {
           "title": "Pool.Exec",
-          "body": "Runs a statement and returns the number of rows affected.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.",
+          "body": "Runs a statement and returns the number of rows affected.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.\n\n### Example: Knowing how many rows changed\n\nZero rows is not an error.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 10)\n    pool.Exec(\"DROP TABLE IF EXISTS doc_exec\", [])\n    pool.Exec(\"CREATE TABLE doc_exec (name text, price numeric)\", [])\n    @pool.Exec(\"INSERT INTO doc_exec VALUES ('pen', 1.50), ('ink', 4)\", [])\n    @pool.Exec(\"UPDATE doc_exec SET price = price * 2 WHERE name = $1\", [db.Text(\"book\")])\n    pool.Exec(\"DROP TABLE doc_exec\", [])\n    pool.Close()\n}\n```\n\n```output\n2\n0\n```",
           "symbols": [
             "Pool.Exec"
           ]
         },
         {
           "title": "Pool.Tx",
-          "body": "Runs a function inside a transaction, on a connection of its own. It commits when the\nfunction ends, and rolls back when it raises an error, which reaches the caller.\n\n- `f` — receives the connection. Use that one, not the pool, for everything in the transaction.\n\n```p21\npool.Tx(func(c: *pg.Conn) {\n    _, err := c.Exec(\"UPDATE accounts SET balance = balance - 10 WHERE id = $1\", [db.Int(1)])\n    if (err != null) { error(err) }\n    _, err2 := c.Exec(\"UPDATE accounts SET balance = balance + 10 WHERE id = $1\", [db.Int(2)])\n    if (err2 != null) { error(err2) }\n})\n```",
+          "body": "Runs a function inside a transaction, on a connection of its own. It commits when the\nfunction ends, and rolls back when it raises an error, which reaches the caller.\n\n- `f` — receives the connection. Use that one, not the pool, for everything in the transaction.\n\n### Example: Moving money, or nothing at all\n\nAn account cannot go below zero. When that happens, the other one does not change either.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc move(pool: *pg.Pool, amount: int) {\n    _, failed := pool.Tx(func(c: *pg.Conn) {\n        _, err := c.Exec(\"UPDATE doc_accounts SET balance = balance + $1 WHERE id = 2\", [db.Int(amount)])\n        if (err != null) { error(err) }\n        _, refused := c.Exec(\"UPDATE doc_accounts SET balance = balance - $1 WHERE id = 1\", [db.Int(amount)])\n        if (refused != null) { error(refused) }\n    })\n    if (failed != null) { error(failed) }\n}\n\nfunc show(pool: *pg.Pool) {\n    for (row in pool.Query(\"SELECT id, balance FROM doc_accounts ORDER BY id\", []).Rows) { @\"account %1: %2\", row[0].Int(), row[1].Int() }\n}\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 10)\n    pool.Exec(\"DROP TABLE IF EXISTS doc_accounts\", [])\n    pool.Exec(\"CREATE TABLE doc_accounts (id int, balance int CHECK (balance >= 0))\", [])\n    pool.Exec(\"INSERT INTO doc_accounts VALUES (1, 100), (2, 0)\", [])\n    move(&pool, 30)\n    show(&pool)\n    _, err := move(&pool, 500)\n    @err != null\n    show(&pool)\n    pool.Exec(\"DROP TABLE doc_accounts\", [])\n    pool.Close()\n}\n```\n\n```output\naccount 1: 70\naccount 2: 30\ntrue\naccount 1: 70\naccount 2: 30\n```",
           "symbols": [
             "Pool.Tx"
           ]
         },
         {
           "title": "Pool.Stats",
-          "body": "The number of open and free connections and the maximum, as text.",
+          "body": "The number of open and free connections and the maximum, as text.\n\n### Example: Looking at a pool that is busy\n\nPut this text in the logs when queries seem slow: if none is free, the pool is too small.\n\n```p21\nuse p21.async\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 2)\n    slow := spawn(func() { pool.Query(\"SELECT pg_sleep(0.3)\", []) })\n    async.Sleep(150)\n    @pool.Stats()\n    await(slow)\n    @pool.Stats()\n    pool.Close()\n}\n```\n\n```output\nopen=1 idle=0 max=2\nopen=1 idle=1 max=2\n```",
           "symbols": [
             "Pool.Stats"
           ]
         },
         {
           "title": "Pool.Close",
-          "body": "Closes the free connections; those in use close when they are returned.",
+          "body": "Closes the free connections; those in use close when they are returned.\n\n### Example: At the end of the program\n\nClose it after the last query.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    pool := pg.NewPool(\"postgres://postgres:secret@127.0.0.1:5432/postgres\", 2)\n    @pool.Query(\"SELECT 'done'\", []).Rows[0][0].Str()\n    pool.Close()\n}\n```\n\n```output\ndone\n```",
           "symbols": [
             "Pool.Close"
           ]
@@ -114,35 +114,35 @@
         },
         {
           "title": "Connect",
-          "body": "Connects and authenticates, with SCRAM-SHA-256, MD5 or a plain password, as the server asks.\n\n- `url` — `postgres://user:password@host:port/database?option=value`. Write special characters as in any URL: `@` is `%40`.\n\n| Option | Values |\n|---|---|\n| `sslmode` | `prefer` (default): TLS if the server has it; `disable`; `require`: TLS without checking the certificate; `verify-full`: TLS with the certificate and the name checked |\n| `sslrootcert` | file with the certificate authority, for `verify-full` with a private one |\n| `channel_binding` | `prefer` (default), `disable`, `require`: ties the authentication to the certificate of the server |\n\nUse `verify-full` across a network: the other modes do not detect a false server.\n\n```p21\nc := pg.Connect(\"postgres://brigitte:secret@db.example.com/shop?sslmode=verify-full\")\n@\"%1, TLS: %2\", c.ServerVersion(), c.Secure()\nc.Close()\n```",
+          "body": "Connects and authenticates, with SCRAM-SHA-256, MD5 or a plain password, as the server asks.\n\n- `url` — `postgres://user:password@host:port/database?option=value`. Write special characters as in any URL: `@` is `%40`.\n\n| Option | Values |\n|---|---|\n| `sslmode` | `prefer` (default): TLS if the server has it; `disable`; `require`: TLS without checking the certificate; `verify-full`: TLS with the certificate and the name checked |\n| `sslrootcert` | file with the certificate authority, for `verify-full` with a private one |\n| `channel_binding` | `prefer` (default), `disable`, `require`: ties the authentication to the certificate of the server |\n\nUse `verify-full` across a network: the other modes do not detect a false server.\n\n### Example: A wrong password\n\nThe error says what happened, without showing the password.\n\n```p21\nuse p21.str\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    @conn.Query(\"SELECT 'connected'\", []).Rows[0][0].Str()\n    conn.Close()\n\n    _, err := pg.Connect(\"postgres://postgres:wrong@127.0.0.1:5432/postgres\")\n    @err.kind\n    @str.Contains(err.message, \"password\")\n}\n```\n\n```output\nconnected\ndb\ntrue\n```",
           "symbols": [
             "Connect"
           ]
         },
         {
           "title": "Conn",
-          "body": "A connection.\n\n- `Params` — what the server reports about itself, such as `server_version` and `TimeZone`.",
+          "body": "A connection.\n\n- `Params` — what the server reports about itself, such as `server_version` and `TimeZone`.\n\n### Example: What the server says about itself\n\n`Params` is filled when the connection opens.\n\n```p21\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    @conn.Params[\"server_encoding\"]\n    @conn.Params[\"is_superuser\"]\n    conn.Close()\n}\n```\n\n```output\nUTF8\non\n```",
           "symbols": [
             "Conn"
           ]
         },
         {
           "title": "Conn.Query",
-          "body": "Runs a statement and returns every row, also from `INSERT ... RETURNING`.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.",
+          "body": "Runs a statement and returns every row, also from `INSERT ... RETURNING`.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.\n\n### Example: Inserting and reading the new number\n\n`RETURNING` gives columns of the rows that were inserted.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    for (name in [\"pen\", \"ink\"]) {\n        r := conn.Query(\"INSERT INTO items (name) VALUES ($1) RETURNING id, name\", [db.Text(name)])\n        @\"%1 is number %2\", r.Get(0, \"name\").Str(), r.Get(0, \"id\").Int()\n    }\n    conn.Close()\n}\n```\n\n```output\npen is number 1\nink is number 2\n```",
           "symbols": [
             "Conn.Query"
           ]
         },
         {
           "title": "Conn.Exec",
-          "body": "Runs a statement and returns the number of rows affected.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.",
+          "body": "Runs a statement and returns the number of rows affected.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n- `args` — the values, in order.\n\n### Example: An error that does not end the connection\n\nThe code `23505` means that the value is repeated. The connection still works.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE users (email text UNIQUE)\", [])\n    @conn.Exec(\"INSERT INTO users VALUES ('brigitte@example.com')\", [])\n    _, err := conn.Exec(\"INSERT INTO users VALUES ('brigitte@example.com')\", [])\n    @err.message\n    @conn.Exec(\"INSERT INTO users VALUES ('nuno@example.com')\", [])\n    conn.Close()\n}\n```\n\n```output\n1\nERROR: duplicate key value violates unique constraint \"users_email_key\" (SQLSTATE 23505)\n1\n```",
           "symbols": [
             "Conn.Exec"
           ]
         },
         {
           "title": "Conn.Begin, Conn.Commit, Conn.Rollback",
-          "body": "Start, keep and undo a transaction. They do not reserve the connection: when several\ntasks share it, use `Pool.Tx`.",
+          "body": "Start, keep and undo a transaction. They do not reserve the connection: when several\ntasks share it, use `Pool.Tx`.\n\n### Example: Changing your mind\n\nAfter `Rollback`, everything is as before `Begin`.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc count(conn: *pg.Conn) : int { return conn.Query(\"SELECT count(*) FROM items\", []).Rows[0][0].Int() }\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    conn.Begin()\n    conn.Exec(\"INSERT INTO items (name) VALUES ('pen')\", [])\n    @count(&conn)\n    conn.Rollback()\n    @count(&conn)\n\n    conn.Begin()\n    conn.Exec(\"INSERT INTO items (name) VALUES ('ink')\", [])\n    conn.Commit()\n    @count(&conn)\n    conn.Close()\n}\n```\n\n```output\n1\n0\n1\n```",
           "symbols": [
             "Conn.Begin",
             "Conn.Commit",
@@ -151,63 +151,63 @@
         },
         {
           "title": "Conn.Cancel",
-          "body": "Interrupts the statement in progress. Call it from another task: the statement fails\nwith SQLSTATE 57014 and the connection remains usable.\n\n```p21\nreport := spawn(func() : db.Result { return conn.Query(\"SELECT pg_sleep(60)\", []) })\nconn.Cancel()\n_, err := await(report)\n```",
+          "body": "Interrupts the statement in progress. Call it from another task: the statement fails\nwith SQLSTATE 57014 and the connection remains usable.\n\n### Example: Giving up on a slow query\n\nThe query would take a minute. It ends after a fifth of a second.\n\n```p21\nuse p21.async\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    report := spawn(func() {\n        _, failed := conn.Query(\"SELECT pg_sleep(60)\", [])\n        if (failed != null) { @failed.message }\n    })\n    async.Sleep(200)\n    conn.Cancel()\n    await(report)\n    @conn.Query(\"SELECT 'still working'\", []).Rows[0][0].Str()\n    conn.Close()\n}\n```\n\n```output\nERROR: canceling statement due to user request (SQLSTATE 57014)\nstill working\n```",
           "symbols": [
             "Conn.Cancel"
           ]
         },
         {
           "title": "Conn.ServerVersion",
-          "body": "The version of the server, such as `17.6`.",
+          "body": "The version of the server, such as `17.6`.\n\n### Example: Refusing an old server\n\nThe first number is the one that matters.\n\n```p21\nuse p21.str\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    major := str.ToInt(str.Split(conn.ServerVersion(), \".\")[0])\n    if (major < 14) { error(\"PostgreSQL 14 or newer is needed\", \"config\") }\n    @\"good enough\"\n    conn.Close()\n}\n```\n\n```output\ngood enough\n```",
           "symbols": [
             "Conn.ServerVersion"
           ]
         },
         {
           "title": "Conn.Secure",
-          "body": "Tells whether the connection uses TLS.",
+          "body": "Tells whether the connection uses TLS.\n\n### Example: Choosing not to use TLS\n\nIn your own computer it does not matter. Across a network, use `verify-full`.\n\n```p21\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres?sslmode=disable\")\n    @conn.Secure()\n    conn.Close()\n}\n```\n\n```output\nfalse\n```",
           "symbols": [
             "Conn.Secure"
           ]
         },
         {
           "title": "Conn.Close",
-          "body": "Ends the session.",
+          "body": "Ends the session.\n\n### Example: Closing whatever happens\n\n`defer` closes the connection when the function ends, also after an error.\n\n```p21\nuse p21@npinto21-dev/pg@v0\n\nfunc today() : string {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    defer conn.Close()\n    return conn.Query(\"SELECT 'open until six'\", []).Rows[0][0].Str()\n}\n\nfunc main() {\n    @today()\n}\n```\n\n```output\nopen until six\n```",
           "symbols": [
             "Conn.Close"
           ]
         },
         {
           "title": "Conn.Prepare",
-          "body": "Analyses a statement once on the server, to run it many times.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n\n```p21\ninsert := conn.Prepare(\"INSERT INTO items (name) VALUES ($1)\")\nfor (name in [\"pen\", \"ink\"]) { insert.Exec([db.Text(name)]) }\ninsert.Close()\n```",
+          "body": "Analyses a statement once on the server, to run it many times.\n\n- `sql` — the statement, with `$1`, `$2`, ... in the place of each value.\n\n### Example: Many rows, one statement\n\nFor thousands of rows, [CopyRows](copy.md) is faster.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    insert := conn.Prepare(\"INSERT INTO items (name) VALUES ($1)\")\n    for (name in [\"pen\", \"ink\", \"book\"]) { insert.Exec([db.Text(name)]) }\n    insert.Close()\n    @conn.Query(\"SELECT count(*) FROM items\", []).Rows[0][0].Int()\n    conn.Close()\n}\n```\n\n```output\n3\n```",
           "symbols": [
             "Conn.Prepare"
           ]
         },
         {
           "title": "Stmt",
-          "body": "A prepared statement, valid only on its connection.",
+          "body": "A prepared statement, valid only on its connection.\n\n### Example: A statement kept for the whole program\n\nIt belongs to the connection that prepared it.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    double := conn.Prepare(\"SELECT $1::int * 2\")\n    for (n in [4, 21]) { @double.Query([db.Int(n)]).Rows[0][0].Int() }\n    double.Close()\n    conn.Close()\n}\n```\n\n```output\n8\n42\n```",
           "symbols": [
             "Stmt"
           ]
         },
         {
           "title": "Stmt.Query",
-          "body": "Runs the statement and returns every row.\n\n- `args` — the values, in order.",
+          "body": "Runs the statement and returns every row.\n\n- `args` — the values, in order.\n\n### Example: The same question for several values\n\nThe server analyses the statement only once.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    conn.Exec(\"INSERT INTO items (name, price) VALUES ('pen', 1.50), ('ink', 4)\", [])\n    price := conn.Prepare(\"SELECT price FROM items WHERE name = $1\")\n    for (name in [\"pen\", \"ink\"]) { @\"%name costs %1\", price.Query([db.Text(name)]).Rows[0][0].Str() }\n    price.Close()\n    conn.Close()\n}\n```\n\n```output\npen costs 1.50\nink costs 4\n```",
           "symbols": [
             "Stmt.Query"
           ]
         },
         {
           "title": "Stmt.Exec",
-          "body": "Runs the statement and returns the number of rows affected.\n\n- `args` — the values, in order.",
+          "body": "Runs the statement and returns the number of rows affected.\n\n- `args` — the values, in order.\n\n### Example: Changing several rows\n\nEach call gives how many rows changed.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    conn.Exec(\"INSERT INTO items (name) VALUES ('pen'), ('pen'), ('ink')\", [])\n    remove := conn.Prepare(\"DELETE FROM items WHERE name = $1\")\n    for (name in [\"pen\", \"book\"]) { @\"%name: %1\", remove.Exec([db.Text(name)]) }\n    remove.Close()\n    conn.Close()\n}\n```\n\n```output\npen: 2\nbook: 0\n```",
           "symbols": [
             "Stmt.Exec"
           ]
         },
         {
           "title": "Stmt.Close",
-          "body": "Releases the statement on the server.",
+          "body": "Releases the statement on the server.\n\n### Example: Releasing a statement\n\nThe connection goes on working.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    one := conn.Prepare(\"SELECT 1\")\n    @one.Query([]).Rows[0][0].Int()\n    one.Close()\n    @conn.Query(\"SELECT 2\", []).Rows[0][0].Int()\n    conn.Close()\n}\n```\n\n```output\n1\n2\n```",
           "symbols": [
             "Stmt.Close"
           ]
@@ -226,21 +226,21 @@
         },
         {
           "title": "Conn.CopyRows",
-          "body": "Inserts rows and returns how many.\n\n- `table` — `table` or `schema.table`.\n- `columns` — the names of the columns.\n- `rows` — the values of each row, in the order of the columns.\n\n```p21\nconn.CopyRows(\"shop.items\", [\"name\", \"price\"], [[db.Text(\"pen\"), db.Float(1.5)], [db.Text(\"ink\"), db.Null()]])\n```",
+          "body": "Inserts rows and returns how many.\n\n- `table` — `table` or `schema.table`.\n- `columns` — the names of the columns.\n- `rows` — the values of each row, in the order of the columns.\n\n### Example: Ten thousand rows at once\n\nBuild the rows and send them together.\n\n```p21\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    rows : db.Value[][] = []\n    for (i := 1; i <= 10000; i++) { rows.push([db.Text($\"item %i\"), db.Int(i)]) }\n    @conn.CopyRows(\"items\", [\"name\", \"price\"], rows)\n    @conn.Query(\"SELECT name FROM items WHERE price = 10000\", []).Rows[0][0].Str()\n    conn.Close()\n}\n```\n\n```output\n10000\nitem 10000\n```",
           "symbols": [
             "Conn.CopyRows"
           ]
         },
         {
           "title": "Conn.CopyIn",
-          "body": "Sends data already in a `COPY` format and returns the number of rows.\n\n- `sql` — a `COPY ... FROM STDIN` statement.\n- `next` — returns the next block of data, or an empty array at the end. An error cancels everything.\n\n```p21\nblocks := [\"1,pen\\n\", \"2,ink\\n\"]\nconn.CopyIn(\"COPY items FROM STDIN (FORMAT csv)\", func() : u8[] {\n    if (len(blocks) == 0) { return [] }\n    return blocks.pop()#u8[]\n})\n```",
+          "body": "Sends data already in a `COPY` format and returns the number of rows.\n\n- `sql` — a `COPY ... FROM STDIN` statement.\n- `next` — returns the next block of data, or an empty array at the end. An error cancels everything.\n\n### Example: Loading a CSV file\n\nThe file is read and sent in pieces, so its size does not matter.\n\n```p21\nuse p21.io\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    file := io.Open(\"items.csv\")\n    sent := 0\n    @conn.CopyIn(\"COPY items (name, price) FROM STDIN (FORMAT csv)\", func() : u8[] {\n        part := file.ReadAt(sent, 65536)\n        sent += len(part)\n        return part\n    })\n    file.Close()\n    for (row in conn.Query(\"SELECT name, price FROM items ORDER BY id\", []).Rows) { @\"%1 %2\", row[0].Str(), row[1].Str() }\n    conn.Close()\n}\n```\n\n```sh\nprintf 'pen,1.50\\nink,4\\n' > items.csv\np21c run main.p21\n```\n\n```output\n2\npen 1.50\nink 4\n```",
           "symbols": [
             "Conn.CopyIn"
           ]
         },
         {
           "title": "Conn.CopyOut",
-          "body": "Receives data in a `COPY` format and returns the number of rows.\n\n- `sql` — a `COPY ... TO STDOUT` statement.\n- `sink` — receives each block of data.\n\n```p21\nconn.CopyOut(\"COPY items TO STDOUT (FORMAT csv)\", func(block: u8[]) { @block#string })\n```",
+          "body": "Receives data in a `COPY` format and returns the number of rows.\n\n- `sql` — a `COPY ... TO STDOUT` statement.\n- `sink` — receives each block of data.\n\n### Example: Writing a table to a CSV file\n\n`HEADER` puts the names of the columns in the first line.\n\n```p21\nuse p21.io\nuse p21.db\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Exec(\"CREATE TEMP TABLE items (id serial PRIMARY KEY, name text, price numeric)\", [])\n    conn.Exec(\"INSERT INTO items (name, price) VALUES ('pen', 1.50), ('ink', 4)\", [])\n    io.WriteFile(\"items.csv\", \"\")\n    @conn.CopyOut(\"COPY items TO STDOUT (FORMAT csv, HEADER)\", func(block: u8[]) { io.AppendBytes(\"items.csv\", block) })\n    conn.Close()\n}\n```\n\n```sh\np21c run main.p21\ncat items.csv\n```\n\n```output\n2\nid,name,price\n1,pen,1.50\n2,ink,4\n```",
           "symbols": [
             "Conn.CopyOut"
           ]
@@ -254,12 +254,12 @@
       "sections": [
         {
           "title": "",
-          "body": "PostgreSQL delivers short messages between sessions. Nothing is stored: a program that\nis not listening loses them.\n\n```p21\nconn.Listen(\"orders\")\nwhile (true) {\n    note, err := conn.WaitNotification(30000)\n    if (err != null and err.kind == \"timeout\") { continue }\n    if (err != null) { error(err) }\n    @\"%note.Channel: %note.Payload\"\n}\n```",
+          "body": "PostgreSQL delivers short messages between sessions. Nothing is stored: a program that\nis not listening loses them.",
           "symbols": []
         },
         {
           "title": "Conn.Listen, Conn.Unlisten",
-          "body": "Start and stop receiving the messages of a channel. Keep one connection just for this.\n\n- `channel` — the name of the channel.",
+          "body": "Start and stop receiving the messages of a channel. Keep one connection just for this.\n\n- `channel` — the name of the channel.\n\n### Example: Only while it matters\n\nAfter `Unlisten`, the messages of the channel stop.\n\n```p21\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Listen(\"doc_listen\")\n    conn.Notify(\"doc_listen\", \"one\")\n    @conn.WaitNotification(1000).Payload\n    conn.Unlisten(\"doc_listen\")\n    conn.Notify(\"doc_listen\", \"two\")\n    _, err := conn.WaitNotification(200)\n    @err.kind\n    conn.Close()\n}\n```\n\n```output\none\ntimeout\n```",
           "symbols": [
             "Conn.Listen",
             "Conn.Unlisten"
@@ -267,21 +267,21 @@
         },
         {
           "title": "Conn.Notify",
-          "body": "Sends a message. Inside a transaction, it leaves only on commit.\n\n- `channel` — the name of the channel.\n- `payload` — the text, up to about 8000 bytes.",
+          "body": "Sends a message. Inside a transaction, it leaves only on commit.\n\n- `channel` — the name of the channel.\n- `payload` — the text, up to about 8000 bytes.\n\n### Example: Telling the others only when it is done\n\nInside a transaction, the message waits for `Commit`.\n\n```p21\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    listener := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    listener.Listen(\"doc_notify\")\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n\n    conn.Begin()\n    conn.Notify(\"doc_notify\", \"order 7\")\n    _, early := listener.WaitNotification(200)\n    @early.kind\n    conn.Commit()\n    @listener.WaitNotification(1000).Payload\n    listener.Close()\n    conn.Close()\n}\n```\n\n```output\ntimeout\norder 7\n```",
           "symbols": [
             "Conn.Notify"
           ]
         },
         {
           "title": "Conn.WaitNotification",
-          "body": "Waits for the next message. While it waits, other statements on this connection wait too.\nFails with the kind `timeout` when none arrives in time.\n\n- `ms` — the longest wait in milliseconds; -1 waits forever.",
+          "body": "Waits for the next message. While it waits, other statements on this connection wait too.\nFails with the kind `timeout` when none arrives in time.\n\n- `ms` — the longest wait in milliseconds; -1 waits forever.\n\n### Example: Waiting without end, and stopping\n\nA `timeout` is only a pause: go round again. Any other error ends the task.\n\n```p21\nuse p21.async\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    listener := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    listener.Listen(\"doc_wait\")\n    work := spawn(func() {\n        while (true) {\n            note, err := listener.WaitNotification(30000)\n            if (err != null and err.kind == \"timeout\") { continue }\n            if (err != null) { return }\n            if (note.Payload == \"stop\") { return }\n            @\"received %note.Payload\"\n        }\n    })\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    for (text in [\"order 7\", \"order 8\", \"stop\"]) { conn.Notify(\"doc_wait\", text) }\n    await(work)\n    listener.Close()\n    conn.Close()\n}\n```\n\n```output\nreceived order 7\nreceived order 8\n```",
           "symbols": [
             "Conn.WaitNotification"
           ]
         },
         {
           "title": "Notification",
-          "body": "A message received.\n\n- `Channel` — the channel.\n- `Payload` — the text.\n- `Pid` — the server process of the session that sent it.",
+          "body": "A message received.\n\n- `Channel` — the channel.\n- `Payload` — the text.\n- `Pid` — the server process of the session that sent it.\n\n### Example: Two channels in one connection\n\n`Channel` says which one the message came from.\n\n```p21\nuse p21@npinto21-dev/pg@v0\n\nfunc main() {\n    conn := pg.Connect(\"postgres://postgres:secret@127.0.0.1:5432/postgres\")\n    conn.Listen(\"doc_orders\")\n    conn.Listen(\"doc_payments\")\n    conn.Notify(\"doc_payments\", \"42\")\n    note := conn.WaitNotification(1000)\n    @\"%note.Channel: %note.Payload\"\n    @note.Pid > 0\n    conn.Close()\n}\n```\n\n```output\ndoc_payments: 42\ntrue\n```",
           "symbols": [
             "Notification"
           ]

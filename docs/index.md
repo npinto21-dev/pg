@@ -14,15 +14,28 @@ use p21.db
 use p21@npinto21-dev/pg@v0
 
 func main() {
-    pool := pg.NewPool("postgres://brigitte:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
-    pool.Exec("INSERT INTO items (name) VALUES ($1)", [db.Text("pen")])
-    for (row in pool.Query("SELECT id, name FROM items", []).Rows) { @"%1 %2", row[0].Int(), row[1].Str() }
+    pool := pg.NewPool("postgres://postgres:secret@127.0.0.1:5432/postgres", 10)
+    pool.Exec("DROP TABLE IF EXISTS doc_items", [])
+    pool.Exec("CREATE TABLE doc_items (id serial PRIMARY KEY, name text)", [])
+    pool.Exec("INSERT INTO doc_items (name) VALUES ($1)", [db.Text("pen")])
+    for (row in pool.Query("SELECT id, name FROM doc_items", []).Rows) { @"%1 %2", row[0].Int(), row[1].Str() }
     pool.Close()
 }
 ```
 
+```output
+1 pen
+```
+
+Across a network, add `?sslmode=verify-full` to the address: see [Connection](connection.md).
+
 Errors have the kind `db`. Those of the server carry the code:
 `ERROR: duplicate key value (SQLSTATE 23505)`. After one, the connection remains usable.
+
+The examples of this documentation are complete. To try one, save it as `main.p21` in an empty folder and run
+`p21c mod tidy .` once. Then use the commands below it, or `p21c run main.p21` when there are none. A line that ends in `&` leaves the program running: wait for it to start before the next line, and
+stop it with `kill %1`.
+They expect PostgreSQL on port 5432, with the user `postgres` and the password `secret`.
 
 ## Types
 
@@ -42,6 +55,17 @@ PostgreSQL writes parameters as `$1`, SQLite as `?`.
 
 ```p21
 use p21.db
+use p21@npinto21-dev/pg@v0
 
-func count(c: db.Conn) : int { return c.Query("SELECT count(*) FROM items", []).Rows[0][0].Int() }
+func count(c: db.Conn) : int { return c.Query("SELECT count(*) FROM pg_database WHERE datname = 'postgres'", []).Rows[0][0].Int() }
+
+func main() {
+    conn := pg.Connect("postgres://postgres:secret@127.0.0.1:5432/postgres")
+    @count(&conn)
+    conn.Close()
+}
+```
+
+```output
+1
 ```
