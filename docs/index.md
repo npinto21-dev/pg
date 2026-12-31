@@ -14,7 +14,7 @@ use p21.db
 use p21@npinto21-dev/pg@v0
 
 func main() {
-    pool := pg.NewPool("postgres://ana:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
+    pool := pg.NewPool("postgres://brigitte:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
     pool.Exec("INSERT INTO items (name) VALUES ($1)", [db.Text("pen")])
     for (row in pool.Query("SELECT id, name FROM items", []).Rows) { @"%1 %2", row[0].Int(), row[1].Str() }
     pool.Close()

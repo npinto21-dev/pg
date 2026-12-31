@@ -8,7 +8,7 @@ use p21.db
 use p21@npinto21-dev/pg@v0
 
 func main() {
-    pool := pg.NewPool("postgres://ana:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
+    pool := pg.NewPool("postgres://brigitte:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
     rows := pool.Query("SELECT name FROM items WHERE price > $1", [db.Float(1.5)])
     for (row in rows.Rows) { @row[0].Str() }
     pool.Close()

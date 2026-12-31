@@ -20,7 +20,7 @@ Connects and authenticates, with SCRAM-SHA-256, MD5 or a plain password, as the 
 Use `verify-full` across a network: the other modes do not detect a false server.
 
 ```p21
-c := pg.Connect("postgres://ana:secret@db.example.com/shop?sslmode=verify-full")
+c := pg.Connect("postgres://brigitte:secret@db.example.com/shop?sslmode=verify-full")
 @"%1, TLS: %2", c.ServerVersion(), c.Secure()
 c.Close()
 ```

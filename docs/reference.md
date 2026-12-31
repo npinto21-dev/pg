@@ -24,7 +24,7 @@ use p21.db
 use p21@npinto21-dev/pg@v0
 
 func main() {
-    pool := pg.NewPool("postgres://ana:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
+    pool := pg.NewPool("postgres://brigitte:secret@127.0.0.1:5432/shop?sslmode=verify-full", 10)
     pool.Exec("INSERT INTO items (name) VALUES ($1)", [db.Text("pen")])
     for (row in pool.Query("SELECT id, name FROM items", []).Rows) { @"%1 %2", row[0].Int(), row[1].Str() }
     pool.Close()
@@ -171,7 +171,7 @@ Connects and authenticates, with SCRAM-SHA-256, MD5 or a plain password, as the 
 Use `verify-full` across a network: the other modes do not detect a false server.
 
 ```p21
-c := pg.Connect("postgres://ana:secret@db.example.com/shop?sslmode=verify-full")
+c := pg.Connect("postgres://brigitte:secret@db.example.com/shop?sslmode=verify-full")
 @"%1, TLS: %2", c.ServerVersion(), c.Secure()
 c.Close()
 ```
